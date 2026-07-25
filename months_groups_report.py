@@ -11,11 +11,19 @@ import re
 # ==========================================
 # 1. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
 # ==========================================
+print("=" * 60)
+print("[СТАРТ] Отчет по месяцам (сгруппированные артикулы)")
+print("=" * 60)
+
+print("[1/7] Загрузка настроек и ключей из keys.env...")
 load_dotenv('keys.env')
 CLIENT_ID = os.getenv("CLIENT_ID")
 API_KEY = os.getenv("API_KEY")
 LOGIN = os.getenv("LOGIN")
 PASSWORD = os.getenv("PASSWORD")
+print(f"[1/7] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID else 'ОТСУТСТВУЕТ'}, "
+      f"API_KEY: {'есть' if API_KEY else 'ОТСУТСТВУЕТ'}, "
+      f"LOGIN: {'есть' if LOGIN else 'ОТСУТСТВУЕТ'})")
 
 OZON_BASE_URL = "https://api-seller.ozon.ru"
 URL_PRODUCT_LIST = '/v3/product/list'
@@ -47,14 +55,17 @@ def ozon_post(client_id: str, api_key: str, path: str, payload: dict) -> dict:
         "Content-Type": "application/json",
     }
     url = f"{OZON_BASE_URL}{path}"
+    cursor_info = payload.get('cursor') or payload.get('last_id')
+    print(f"    [API >>] POST {path} (cursor/last_id={cursor_info})")
     resp = requests.post(url, headers=headers, json=payload)
     if not resp.ok:
         print(f"\n[!!!] Ошибка Ozon API на пути {path}")
         print(f"Статус-код: {resp.status_code}")
         print(f"Ответ сервера: {resp.text}")
         print("-" * 40)
-        
+
     resp.raise_for_status()
+    print(f"    [API <<] {path} -> статус {resp.status_code}")
     return resp.json()
 
 
@@ -63,13 +74,16 @@ def post_1C(login: str, password: str):
         "Content-Type": "application/json",
     }
     url = "http://ts.jedatools.ru:8080/UT11_Jeda/hs/service/get_stock/"
+    print(f"[API >>] GET {url}")
     resp = requests.get(url, headers=headers, auth=(login, password))
     resp.raise_for_status()
+    print(f"[API <<] 1C -> статус {resp.status_code}")
     return resp.json()
 
 # ==========================================
 # 3. РАСЧЕТ ВРЕМЕННЫХ ИНТЕРВАЛОВ (МЕСЯЦЫ МСК)
 # ==========================================
+print("[2/7] Расчет временных интервалов по месяцам (МСК)...")
 # Устанавливаем часовой пояс Москвы (UTC+3)
 tz_moscow = timezone(timedelta(hours=3))
 now_msk = datetime.now(tz_moscow)
@@ -103,41 +117,55 @@ for w in range(WEEKS_COUNT):
     # Сдвигаем точку отсчета назад для следующей итерации цикла
     first_day_current_month = first_day_target_month
 
+for m in weeks_intervals:
+    print(f"    - Месяц {m['label']}: {m['since']} .. {m['to']}")
 
 # ==========================================
 # 4. СБОР И ГРУППИРОВКА ДАННЫХ ИЗ OZON
 # ==========================================
-for week_data in weeks_intervals:
+print(f"[3/7] Сбор данных из Ozon API за {len(weeks_intervals)} месяца(ев)...")
+for week_idx, week_data in enumerate(weeks_intervals, start=1):
+    print(f"\n  -- Месяц {week_idx}/{len(weeks_intervals)}: {week_data['label']} --")
     fbo_orders = []
     fbs_orders = []
-    
+
     ozon_payload_fbo = {"filter": {"since": week_data["since"], "to": week_data["to"]}, "limit": 100}
     ozon_payload_fbs = {"filter": {"since": week_data["since"], "to": week_data["to"]}, "limit": 100}
-    
+
     # Сбор FBO по курсору
+    print("  [FBO] Запрос отправлений (постранично)...")
+    fbo_page = 0
     while True:
+        fbo_page += 1
         ozon_fbo_request_result = ozon_post(CLIENT_ID, API_KEY, URL_INFO_FBO, ozon_payload_fbo)
         current_postings = ozon_fbo_request_result.get('postings', [])
         fbo_orders += current_postings
+        print(f"  [FBO] Страница {fbo_page}: получено {len(current_postings)} отправлений (всего: {len(fbo_orders)})")
         has_next = ozon_fbo_request_result.get('has_next', False)
         cursor = ozon_fbo_request_result.get('cursor', '')
         if has_next and cursor:
             ozon_payload_fbo['cursor'] = cursor
         else:
             break
+    print(f"  [FBO] Итого за месяц: {len(fbo_orders)} отправлений")
 
     # Сбор FBS по курсору
+    print("  [FBS] Запрос отправлений (постранично)...")
+    fbs_page = 0
     while True:
+        fbs_page += 1
         ozon_fbs_request_result = ozon_post(CLIENT_ID, API_KEY, URL_INFO_FBS, ozon_payload_fbs)
         current_postings = ozon_fbs_request_result.get('postings', [])
         fbs_orders += current_postings
+        print(f"  [FBS] Страница {fbs_page}: получено {len(current_postings)} отправлений (всего: {len(fbs_orders)})")
         has_next = ozon_fbs_request_result.get('has_next', False)
         cursor = ozon_fbs_request_result.get('cursor', '')
         if has_next and cursor:
             ozon_payload_fbs['cursor'] = cursor
         else:
             break
-    
+    print(f"  [FBS] Итого за месяц: {len(fbs_orders)} отправлений")
+
     all_week_returns = []
     payload_returns = {
         "filter": {
@@ -150,16 +178,21 @@ for week_data in weeks_intervals:
         "limit": 500
     }
     
+    print("  [RETURNS] Запрос возвратов (постранично)...")
+    returns_page = 0
     while True:
+        returns_page += 1
         res_returns = ozon_post(CLIENT_ID, API_KEY, URL_RETURNS_LIST, payload_returns)
         current_returns = res_returns.get('returns', [])
         all_week_returns += current_returns
-        
+        print(f"  [RETURNS] Страница {returns_page}: получено {len(current_returns)} возвратов (всего: {len(all_week_returns)})")
+
         has_next = res_returns.get('has_next', False)
         if has_next and current_returns:
             payload_returns['last_id'] = current_returns[-1].get('id', 0)
         else:
             break
+    print(f"  [RETURNS] Итого за месяц: {len(all_week_returns)} возвратов")
 
     # === ПОДСЧЕТ КОЛИЧЕСТВА И СУММЫ ВОЗВРАТОВ С ОЧИСТКОЙ АРТИКУЛОВ ===
     week_returns_map = {}
@@ -253,12 +286,16 @@ for week_data in weeks_intervals:
         
         all_time_grouped_products[offer_id]["weeks"].append(week_metrics)
 
+    print(f"  [ГРУППИРОВКА] Уникальных артикулов после месяца {week_data['label']}: {len(all_time_grouped_products)}")
+
 # Превращаем в плоский список
 final_products_list = list(all_time_grouped_products.values())
+print(f"\n[4/7] Сбор данных завершен. Всего уникальных сгруппированных артикулов: {len(final_products_list)}")
 
 # ==========================================
 # 5. ЗАПОЛНЕНИЕ ПРОПУЩЕННЫХ НЕДЕЛЬ
 # ==========================================
+print("[5/7] Заполнение пропущенных месяцев нулевыми значениями...")
 for item in final_products_list:
     filled_weeks = []
     for week_data in weeks_intervals:
@@ -279,12 +316,15 @@ for item in final_products_list:
             })
 
     item["weeks"] = filled_weeks
+print(f"[5/7] Заполнение месяцев завершено для {len(final_products_list)} артикулов.")
 
 # ==========================================
 # 6. СВЯЗЫВАНИЕ С ДАННЫМИ ИЗ 1С
 # ==========================================
+print("[6/7] Запрос остатков/каталога из 1C и связывание Brand/Group/Subgroup...")
 request_result_1C = post_1C(LOGIN, PASSWORD)
 items_info_from_1C = request_result_1C[0]['Stocks']
+print(f"[6/7] Получено {len(items_info_from_1C)} позиций из 1C.")
 
 stocks_1C_map = {}
 for stock_item in items_info_from_1C:
@@ -294,18 +334,20 @@ for stock_item in items_info_from_1C:
         articul = clean_offer_id(str(raw_articul))
         stocks_1C_map[articul] = stock_item
 
+matched_count = 0
 for item in final_products_list:
     offer_id = item['offer_id']
     stock_1C = stocks_1C_map.get(offer_id)
     
     if stock_1C:
+        matched_count += 1
         brand = stock_1C.get('Brand', '')
         group = stock_1C.get('Group', '')
         subgroup = stock_1C.get('Subgroup', '')
-        
+
         if not group or group == '':
             group = subgroup
-            
+
         item['Brand'] = brand
         item['Group'] = group
         item['Subgroup'] = subgroup
@@ -314,9 +356,13 @@ for item in final_products_list:
         item['Group'] = ''
         item['Subgroup'] = ''
 
+print(f"[6/7] Сопоставлено с 1C: {matched_count} из {len(final_products_list)} артикулов "
+      f"(без сопоставления: {len(final_products_list) - matched_count}).")
+
 # ==========================================
 # 7. ГЕНЕРАЦИЯ ФИНАЛЬНОГО EXCEL-ОТЧЕТА
 # ==========================================
+print("[7/7] Формирование Excel-отчета...")
 columns_data = []
 
 for item in final_products_list:
@@ -369,16 +415,19 @@ for item in final_products_list:
     columns_data.append(row_base)
 
 # Создаем DataFrame
-# Создаем DataFrame
 df = pd.DataFrame(columns_data)
+print(f"[7/7] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
-output_filename = "Отчет_Продаж_Месяцы.xlsx"
+os.makedirs("reports", exist_ok=True)
+output_filename = os.path.join("reports", "Отчет_Продаж_Месяцы.xlsx")
 
 try:
     # 1. Записываем чистые данные без шапки и без индексов напрямую со 3-й строки
+    print(f"[7/7] Запись данных в файл: {output_filename}...")
     df.to_excel(output_filename, header=False, index=False, startrow=2)
-    
+
     # 2. С помощью openpyxl дорисовываем красивую двухэтажную шапку сверху
+    print("[7/7] Оформление шапки и стилей Excel...")
     import openpyxl
     from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
     
@@ -489,8 +538,11 @@ try:
         
     wb.save(output_filename)
     print(f"\n[ОК] Отчет успешно сгенерирован и оформлен: {output_filename}")
-    
+
 except PermissionError:
     print(f"\n[!!!] Ошибка: Не удалось сохранить отчет. Закройте файл {output_filename} в Excel и запустите скрипт заново.")
 
 print(f"Всего внесено строк с товарами: {len(df)}")
+print("=" * 60)
+print("[ФИНИШ] Работа скрипта завершена.")
+print("=" * 60)
