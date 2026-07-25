@@ -1,0 +1,35 @@
+# JedaScripts
+
+Standalone Python scripts that generate sales-analytics Excel reports for a seller on Ozon marketplace, enriched with brand/group data from an internal 1C (UT11) instance.
+
+## What's here
+
+- `weeks_report.py` — last 3 completed calendar weeks (Mon–Sun, MSK), one row per raw `offer_id` (SKU), no size/variant grouping. Output: `Отчет_Продаж_Недели_Артикулы.xlsx`.
+- `weeks_groups_report.py` — same weekly logic, but collapses size/variant suffixes (e.g. `-42`, `-XL`) into one base article via `clean_offer_id()`. Output: `Отчет_Продаж_Недели_Группы.xlsx`.
+- `months_groups_report.py` — same grouped-article logic as `weeks_groups_report.py` but bucketed into the last 3 completed calendar months. Output: `Отчет_Продаж_Месяцы.xlsx`.
+
+Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the three scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
+
+All three are independent, run-to-completion scripts (no shared module) — expect duplicated logic between them. When fixing a bug in one, check whether the same bug exists in the others.
+
+## Data flow (per script)
+
+1. Load credentials from `keys.env`.
+2. Compute period boundaries in MSK (`timezone(timedelta(hours=3))`).
+3. Page through Ozon Seller API for each period: FBO postings (`/v3/posting/fbo/list`) and FBS postings (`/v4/posting/fbs/list`), cursor-paginated.
+4. Aggregate per `offer_id`: gross ordered qty/amount, "clean" (actually purchased — status `delivered`/`last_mile`) qty/amount, and average price (computed as `clean_amount / clean_qty`, i.e. average price of actual purchases — consistent across all three scripts).
+5. Fill in any period with zero activity so every product has an entry per period.
+6. Fetch stock/catalog data from the internal 1C endpoint and join in Brand/Group/Subgroup by article.
+7. Build a two-row-header Excel file via pandas + openpyxl (merged top header per period, green/red fill for % change columns, currency formatting, autosized columns).
+
+## Credentials
+
+- `keys.env` (gitignored, not committed) holds `CLIENT_ID`, `API_KEY` (Ozon Seller API), and `LOGIN`, `PASSWORD` (1C basic auth). Never print or log these values.
+- The 1C endpoint is a fixed internal URL (`http://ts.jedatools.ru:8080/...`) reachable only from the appropriate network — API calls will fail outside it.
+
+## Conventions
+
+- Comments and prints are in Russian; keep new comments/output consistent with that.
+- `*.xlsx` and `keys.env` are gitignored — never commit generated reports or credentials.
+- No test suite, no package management file (no requirements.txt/pyproject.toml) — dependencies (`requests`, `pandas`, `python-dotenv`, `openpyxl`) are assumed pre-installed in the environment.
+- Ozon API pagination pattern used throughout: loop while `has_next` is true, feeding back `cursor` (postings).

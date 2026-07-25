@@ -28,7 +28,6 @@ URL_INFO_FBS = '/v4/posting/fbs/list'
 URL_INFO_FBO = '/v3/posting/fbo/list'
 URL_DESCRIPTION_CATEGORY_TREE = '/v1/description-category/tree'
 URL_ANALYTICS_STOCKS = '/v1/analytics/stocks'
-URL_RETURNS_LIST = '/v1/returns/list'
 URL_ANALYTICS_MANAGE_STOCKS = '/v1/analytics/manage/stocks'
 
 
@@ -152,56 +151,6 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
             break
     print(f"  [FBS] Итого за неделю: {len(fbs_orders)} отправлений")
 
-    all_week_returns = []
-    payload_returns = {
-        "filter": {
-            "logistic_return_date": {
-                "time_from": week_data["since"],
-                "time_to": week_data["to"]
-            }
-        },
-        "last_id": 0,
-        "limit": 500
-    }
-    
-    print("  [RETURNS] Запрос возвратов (постранично)...")
-    returns_page = 0
-    while True:
-        returns_page += 1
-        res_returns = ozon_post(CLIENT_ID, API_KEY, URL_RETURNS_LIST, payload_returns)
-        current_returns = res_returns.get('returns', [])
-        all_week_returns += current_returns
-        print(f"  [RETURNS] Страница {returns_page}: получено {len(current_returns)} возвратов (всего: {len(all_week_returns)})")
-
-        has_next = res_returns.get('has_next', False)
-        if has_next and current_returns:
-            payload_returns['last_id'] = current_returns[-1].get('id', 0)
-        else:
-            break
-    print(f"  [RETURNS] Итого за неделю: {len(all_week_returns)} возвратов")
-
-    # === ПОДСЧЕТ КОЛИЧЕСТВА ВОЗВРАТОВ ПО АРТИКУЛАМ ===
-    week_returns_map = {}
-    for ret in all_week_returns:
-        product_ret = ret.get('product', {})
-        if product_ret:
-            off_id = product_ret.get('offer_id')
-            if off_id:
-                qty = product_ret.get('quantity', 0)
-                
-                # Достаем цену за 1 штуку и перемножаем на количество в возврате
-                price_str = product_ret.get('price', {}).get('price', 0)
-                price_val = float(price_str) if price_str else 0.0
-                total_return_amount = price_val * qty
-                
-                # Инициализируем товар в карте возвратов, если его еще не было
-                if off_id not in week_returns_map:
-                    week_returns_map[off_id] = {"quantity": 0, "amount": 0.0}
-                    
-                week_returns_map[off_id]["quantity"] += qty
-                week_returns_map[off_id]["amount"] += total_return_amount
-
-    
     # Группируем продажи внутри текущей недели
     current_week_postings = fbo_orders + fbs_orders
     week_products_map = {}
@@ -239,10 +188,12 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
                 }
 
                 
-    # Рассчитываем среднюю цену и сохраняем данные за текущую неделю
+    # Рассчитываем среднюю цену выкупов и сохраняем данные за текущую неделю
     for offer_id, stats in week_products_map.items():
-        avg_price = stats['amount'] / stats['quantity'] if stats['quantity'] > 0 else 0.0
-        
+        clean_qty = stats['clean_qty']
+        clean_amount = stats['clean_amount']
+        avg_price = clean_amount / clean_qty if clean_qty > 0 else 0.0
+
         week_metrics = {
             "week_period": week_data["label"],
             "quantity": stats['quantity'],      # Полное грязное количество заказов
@@ -250,8 +201,6 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
             "avg_price": avg_price,
             "clean_qty": stats['clean_qty'],    # Окончательные выкупы в шт (по статусу)
             "clean_amount": stats['clean_amount'], # Окончательные выкупы в руб (по статусу)
-            "returns_quantity": week_returns_map.get(offer_id, 0),
-            "returns_amount": 0.0  # Оставляем структуру под будущие задачи
         }
 
 
@@ -290,9 +239,7 @@ for item in final_products_list:
                 "amount": 0.0,
                 "avg_price": 0.0,
                 "clean_qty": 0,
-                "clean_amount": 0.0,
-                "returns_quantity": 0,
-                "returns_amount": 0.0
+                "clean_amount": 0.0
             })
 
     item["weeks"] = filled_weeks
@@ -396,7 +343,7 @@ df = pd.DataFrame(columns_data)
 print(f"[7/7] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
 os.makedirs("reports", exist_ok=True)
-output_filename = os.path.join("reports", "Отчет_Продаж_Недели.xlsx")
+output_filename = os.path.join("reports", "Отчет_Продаж_Недели_Артикулы.xlsx")
 
 try:
     # 1. Записываем чистые данные без шапки и без индексов напрямую со 3-й строки
@@ -497,7 +444,7 @@ try:
                         pass
                 
                 # Колонки с количеством штук
-                elif sub_header in ["Количество заказов", "Выкупы кол-во", "returns_quantity"]:
+                elif sub_header in ["Количество заказов", "Выкупы кол-во"]:
                     cell.alignment = align_right
 
     # 4. Автоматический подбор ширины колонок
