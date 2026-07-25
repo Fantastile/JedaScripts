@@ -5,6 +5,8 @@ from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 import re
 
+# year modifications
+
 
 # ==========================================
 # 1. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
