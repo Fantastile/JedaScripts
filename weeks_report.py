@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 # ==========================================
 # 1. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
 # ==========================================
-load_dotenv('Keys.env')
+load_dotenv('keys.env')
 CLIENT_ID = os.getenv("CLIENT_ID")
 API_KEY = os.getenv("API_KEY")
 LOGIN = os.getenv("LOGIN")
