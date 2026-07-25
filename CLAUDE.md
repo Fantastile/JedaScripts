@@ -6,11 +6,14 @@ Standalone Python scripts that generate sales-analytics Excel reports for a sell
 
 - `weeks_report.py` — last 3 completed calendar weeks (Mon–Sun, MSK), one row per raw `offer_id` (SKU), no size/variant grouping. Output: `Отчет_Продаж_Недели_Артикулы.xlsx`.
 - `weeks_groups_report.py` — same weekly logic, but collapses size/variant suffixes (e.g. `-42`, `-XL`) into one base article via `clean_offer_id()`. Output: `Отчет_Продаж_Недели_Группы.xlsx`.
-- `months_groups_report.py` — same grouped-article logic as `weeks_groups_report.py` but bucketed into the last 3 completed calendar months. Output: `Отчет_Продаж_Месяцы.xlsx`.
+- `months_report.py` — same monthly bucketing as `months_groups_report.py`, one row per raw `offer_id` (SKU), no size/variant grouping. Output: `Отчет_Продаж_Месяцы_Артикулы.xlsx`.
+- `months_groups_report.py` — same grouped-article logic as `weeks_groups_report.py` but bucketed into the last 3 completed calendar months. Output: `Отчет_Продаж_Месяцы_Группы.xlsx`.
 
-Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the three scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
+Each pair (weeks/months) follows the same split: the plain script keeps raw `offer_id` rows, the `_groups` script collapses size/variant suffixes via `clean_offer_id()`.
 
-All three are independent, run-to-completion scripts (no shared module) — expect duplicated logic between them. When fixing a bug in one, check whether the same bug exists in the others.
+Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the four scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
+
+All four are independent, run-to-completion scripts (no shared module) — expect duplicated logic between them. When fixing a bug in one, check whether the same bug exists in the others.
 
 ## Data flow (per script)
 
