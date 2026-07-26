@@ -13,8 +13,12 @@ print("=" * 60)
 print("[СТАРТ] Отчет по неделям (сгруппированные артикулы)")
 print("=" * 60)
 
+# Абсолютный путь к корню репозитория (на уровень выше папки со скриптом),
+# чтобы keys.env и папки с отчетами находились независимо от рабочей директории запуска
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 print("[1/7] Загрузка настроек и ключей из keys.env...")
-load_dotenv('keys.env')
+load_dotenv(os.path.join(REPO_ROOT, 'keys.env'))
 CLIENT_ID = os.getenv("CLIENT_ID")
 API_KEY = os.getenv("API_KEY")
 LOGIN = os.getenv("LOGIN")
@@ -423,8 +427,9 @@ for brand in sorted(brands_tree.keys()):
 df = pd.DataFrame(columns_data)
 print(f"[7/7] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
-os.makedirs("reports_grouped", exist_ok=True)
-output_filename = os.path.join("reports_grouped", "Отчет_Продаж_Недели_Группы_Группировка.xlsx")
+reports_dir = os.path.join(REPO_ROOT, "reports_grouped")
+os.makedirs(reports_dir, exist_ok=True)
+output_filename = os.path.join(reports_dir, "Отчет_Продаж_Недели_Группы_Группировка.xlsx")
 
 try:
     # 1. Записываем чистые данные без шапки и без индексов напрямую со 3-й строки
