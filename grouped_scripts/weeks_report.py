@@ -3,14 +3,12 @@ import pandas as pd
 import os
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
-import re
-
 
 # ==========================================
 # 1. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
 # ==========================================
 print("=" * 60)
-print("[СТАРТ] Отчет по неделям (сгруппированные артикулы)")
+print("[СТАРТ] Отчет по неделям (без группировки артикулов)")
 print("=" * 60)
 
 print("[1/7] Загрузка настроек и ключей из keys.env...")
@@ -37,14 +35,6 @@ WEEKS_COUNT = 3
 # ==========================================
 # 2. ОПРЕДЕЛЕНИЕ ФУНКЦИЙ РАБОТЫ С API
 # ==========================================
-def clean_offer_id(raw_id: str) -> str:
-    if not raw_id:
-        return ""
-    pattern = r'-(\d+[A-Za-z]+|[A-Za-z]+|\d{2})$'
-    return re.sub(pattern, '', raw_id)
-
-
-
 def ozon_post(client_id: str, api_key: str, path: str, payload: dict) -> dict:
     headers = {
         "Client-Id": client_id,
@@ -161,27 +151,25 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
             break
     print(f"  [FBS] Итого за неделю: {len(fbs_orders)} отправлений")
 
-    # Группируем продажи внутри текущей недели с модификацией артикулов
+    # Группируем продажи внутри текущей недели
     current_week_postings = fbo_orders + fbs_orders
     week_products_map = {}
     
     for posting in current_week_postings:
+        # Проверяем, является ли это отправление окончательно купленным
         is_delivered = posting.get('status') in ['delivered', 'last_mile']
         
         for product in posting.get('products', []):
-            raw_offer_id = product.get('offer_id')
-            if not raw_offer_id:
+            offer_id = product.get('offer_id')
+            if not offer_id:
                 continue
-            
-            # --- МОДИФИКАЦИЯ: Схлопываем размеры в один базовый артикул ---
-            offer_id = clean_offer_id(raw_offer_id)
-            
-            # Название берем без указания конкретного размера (для сгруппированного товара)
+                
             name = product.get('name', 'Без названия')
             quantity = product.get('quantity', 0)
             price_per_item = float(product.get('price', {}).get('amount', 0))
             total_amount = price_per_item * quantity
             
+            # Если это выкуп, фиксируем чистые штуки и рубли
             clean_qty = quantity if is_delivered else 0
             clean_amount = total_amount if is_delivered else 0.0
             
@@ -200,25 +188,23 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
                 }
 
                 
-    # === РАСЧЕТ ИТОГОВЫХ МЕТРИК И СРЕДНЕЙ ЦЕНЫ НЕДЕЛИ ===
+    # Рассчитываем среднюю цену выкупов и сохраняем данные за текущую неделю
     for offer_id, stats in week_products_map.items():
         clean_qty = stats['clean_qty']
         clean_amount = stats['clean_amount']
-        
-        # [НОВАЯ ЛОГИКА]: Средняя цена = сумма выкупов / количество выкупов
-        if clean_qty > 0:
-            avg_price = clean_amount / clean_qty
-        else:
-            avg_price = 0.0
-            
+        avg_price = clean_amount / clean_qty if clean_qty > 0 else 0.0
+
         week_metrics = {
             "week_period": week_data["label"],
-            "quantity": stats['quantity'],
-            "amount": stats['amount'],
-            "avg_price": avg_price,  # Записываем чистую среднюю цену выкупов
-            "clean_qty": clean_qty,
-            "clean_amount": clean_amount,
+            "quantity": stats['quantity'],      # Полное грязное количество заказов
+            "amount": stats['amount'],          # Полная грязная сумма заказов
+            "avg_price": avg_price,
+            "clean_qty": stats['clean_qty'],    # Окончательные выкупы в шт (по статусу)
+            "clean_amount": stats['clean_amount'], # Окончательные выкупы в руб (по статусу)
         }
+
+
+
         
         if offer_id not in all_time_grouped_products:
             all_time_grouped_products[offer_id] = {
@@ -233,7 +219,7 @@ for week_idx, week_data in enumerate(weeks_intervals, start=1):
 
 # Превращаем в плоский список
 final_products_list = list(all_time_grouped_products.values())
-print(f"\n[4/7] Сбор данных завершен. Всего уникальных сгруппированных артикулов: {len(final_products_list)}")
+print(f"\n[4/7] Сбор данных завершен. Всего уникальных артикулов: {len(final_products_list)}")
 
 # ==========================================
 # 5. ЗАПОЛНЕНИЕ ПРОПУЩЕННЫХ НЕДЕЛЬ
@@ -269,10 +255,8 @@ print(f"[6/7] Получено {len(items_info_from_1C)} позиций из 1C.
 
 stocks_1C_map = {}
 for stock_item in items_info_from_1C:
-    raw_articul = stock_item.get('Articul')
-    if raw_articul:
-        # ИСПРАВЛЕНИЕ: Очищаем артикул из 1С от размеров для правильного сопоставления
-        articul = clean_offer_id(str(raw_articul))
+    articul = stock_item.get('Articul')
+    if articul:
         stocks_1C_map[articul] = stock_item
 
 matched_count = 0
@@ -423,8 +407,8 @@ for brand in sorted(brands_tree.keys()):
 df = pd.DataFrame(columns_data)
 print(f"[7/7] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
-os.makedirs("reports", exist_ok=True)
-output_filename = os.path.join("reports", "Отчет_Продаж_Недели_Группы_Группировка.xlsx")
+os.makedirs("reports_grouped", exist_ok=True)
+output_filename = os.path.join("reports_grouped", "Отчет_Продаж_Недели_Артикулы_Группировка.xlsx")
 
 try:
     # 1. Записываем чистые данные без шапки и без индексов напрямую со 3-й строки

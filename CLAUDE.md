@@ -4,10 +4,10 @@ Standalone Python scripts that generate sales-analytics Excel reports for a sell
 
 ## What's here
 
-There are two parallel sets of the same four scripts, one per folder, differing only in section 7 (Excel generation). Run scripts from the repo root (e.g. `python3 "С_группировкой_по_брендам/weeks_report.py"`) so the relative `keys.env` and `reports/` paths resolve correctly — folder location doesn't matter for those paths, only the working directory does.
+There are two parallel sets of the same four scripts, one per folder, differing only in section 7 (Excel generation). Run scripts from the repo root (e.g. `python3 grouped_scripts/weeks_report.py`) so the relative `keys.env` and `reports_grouped/`/`reports_flat/` paths resolve correctly — folder location doesn't matter for those paths, only the working directory does.
 
-- **`С_группировкой_по_брендам/`** — rows are grouped into a Brand → Group → Subgroup → article hierarchy with a subtotal row at each level (sums, recomputed weighted avg price, recomputed period-over-period %), using Excel's native collapsible row outline (matches the visual style of Ozon's own `ozon_management_*.xlsx` management report, minus the region-cluster level, which isn't tracked here).
-- **`Без_группировки/`** — flat one-row-per-article list, no Brand/Group/Subgroup subtotals, no outline/collapse. This is the original (pre-grouping) report layout, restored from git history (commit `37f1c0b`) as a separate variant rather than replacing the grouped one.
+- **`grouped_scripts/`** — rows are grouped into a Brand → Group → Subgroup → article hierarchy with a subtotal row at each level (sums, recomputed weighted avg price, recomputed period-over-period %), using Excel's native collapsible row outline (matches the visual style of Ozon's own `ozon_management_*.xlsx` management report, minus the region-cluster level, which isn't tracked here). Writes into `reports_grouped/`.
+- **`flat_scripts/`** — flat one-row-per-article list, no Brand/Group/Subgroup subtotals, no outline/collapse. This is the original (pre-grouping) report layout, restored from git history (commit `37f1c0b`) as a separate variant rather than replacing the grouped one. Writes into `reports_flat/`.
 
 Within each folder:
 - `weeks_report.py` — last 3 completed calendar weeks (Mon–Sun, MSK), one row per raw `offer_id` (SKU), no size/variant grouping.
@@ -17,9 +17,9 @@ Within each folder:
 
 Each pair (weeks/months) follows the same split: the plain script keeps raw `offer_id` rows, the `_groups` script collapses size/variant suffixes via `clean_offer_id()`.
 
-Output filenames distinguish both axes (period, article grouping, and subtotal hierarchy) — the `С_группировкой_по_брендам` variants all end in `_Группировка.xlsx`, the `Без_группировки` variants all end in `_Список.xlsx`:
+Output filenames distinguish both axes (period, article grouping, and subtotal hierarchy) — `grouped_scripts` output ends in `_Группировка.xlsx`, `flat_scripts` output ends in `_Список.xlsx`. Each folder also writes to its own reports directory, so both variants can be generated without overwriting each other:
 
-| Script | `С_группировкой_по_брендам/` output | `Без_группировки/` output |
+| Script | `grouped_scripts/` → `reports_grouped/` | `flat_scripts/` → `reports_flat/` |
 |---|---|---|
 | `weeks_report.py` | `Отчет_Продаж_Недели_Артикулы_Группировка.xlsx` | `Отчет_Продаж_Недели_Артикулы_Список.xlsx` |
 | `weeks_groups_report.py` | `Отчет_Продаж_Недели_Группы_Группировка.xlsx` | `Отчет_Продаж_Недели_Группы_Список.xlsx` |
