@@ -17,14 +17,14 @@ Within each folder:
 
 Each pair (weeks/months) follows the same split: the plain script keeps raw `offer_id` rows, the `_groups` script collapses size/variant suffixes via `clean_offer_id()`.
 
-Output filenames distinguish both axes (period, article grouping, and subtotal hierarchy) — the `Без_группировки` variants all end in `_Список.xlsx`, the `С_группировкой_по_брендам` variants don't:
+Output filenames distinguish both axes (period, article grouping, and subtotal hierarchy) — the `С_группировкой_по_брендам` variants all end in `_Группировка.xlsx`, the `Без_группировки` variants all end in `_Список.xlsx`:
 
 | Script | `С_группировкой_по_брендам/` output | `Без_группировки/` output |
 |---|---|---|
-| `weeks_report.py` | `Отчет_Продаж_Недели_Артикулы.xlsx` | `Отчет_Продаж_Недели_Артикулы_Список.xlsx` |
-| `weeks_groups_report.py` | `Отчет_Продаж_Недели_Группы.xlsx` | `Отчет_Продаж_Недели_Группы_Список.xlsx` |
-| `months_report.py` | `Отчет_Продаж_Месяцы_Артикулы.xlsx` | `Отчет_Продаж_Месяцы_Артикулы_Список.xlsx` |
-| `months_groups_report.py` | `Отчет_Продаж_Месяцы_Группы.xlsx` | `Отчет_Продаж_Месяцы_Группы_Список.xlsx` |
+| `weeks_report.py` | `Отчет_Продаж_Недели_Артикулы_Группировка.xlsx` | `Отчет_Продаж_Недели_Артикулы_Список.xlsx` |
+| `weeks_groups_report.py` | `Отчет_Продаж_Недели_Группы_Группировка.xlsx` | `Отчет_Продаж_Недели_Группы_Список.xlsx` |
+| `months_report.py` | `Отчет_Продаж_Месяцы_Артикулы_Группировка.xlsx` | `Отчет_Продаж_Месяцы_Артикулы_Список.xlsx` |
+| `months_groups_report.py` | `Отчет_Продаж_Месяцы_Группы_Группировка.xlsx` | `Отчет_Продаж_Месяцы_Группы_Список.xlsx` |
 
 Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the eight scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
 

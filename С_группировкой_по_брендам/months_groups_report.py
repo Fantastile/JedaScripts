@@ -428,7 +428,7 @@ df = pd.DataFrame(columns_data)
 print(f"[7/7] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
 os.makedirs("reports", exist_ok=True)
-output_filename = os.path.join("reports", "Отчет_Продаж_Месяцы_Группы.xlsx")
+output_filename = os.path.join("reports", "Отчет_Продаж_Месяцы_Группы_Группировка.xlsx")
 
 try:
     # 1. Записываем чистые данные без шапки и без индексов напрямую со 3-й строки
