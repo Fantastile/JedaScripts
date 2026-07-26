@@ -4,16 +4,31 @@ Standalone Python scripts that generate sales-analytics Excel reports for a sell
 
 ## What's here
 
-- `weeks_report.py` — last 3 completed calendar weeks (Mon–Sun, MSK), one row per raw `offer_id` (SKU), no size/variant grouping. Output: `Отчет_Продаж_Недели_Артикулы.xlsx`.
-- `weeks_groups_report.py` — same weekly logic, but collapses size/variant suffixes (e.g. `-42`, `-XL`) into one base article via `clean_offer_id()`. Output: `Отчет_Продаж_Недели_Группы.xlsx`.
-- `months_report.py` — same monthly bucketing as `months_groups_report.py`, one row per raw `offer_id` (SKU), no size/variant grouping. Output: `Отчет_Продаж_Месяцы_Артикулы.xlsx`.
-- `months_groups_report.py` — same grouped-article logic as `weeks_groups_report.py` but bucketed into the last 3 completed calendar months. Output: `Отчет_Продаж_Месяцы_Группы.xlsx`.
+There are two parallel sets of the same four scripts, one per folder, differing only in section 7 (Excel generation). Run scripts from the repo root (e.g. `python3 "С_группировкой_по_брендам/weeks_report.py"`) so the relative `keys.env` and `reports/` paths resolve correctly — folder location doesn't matter for those paths, only the working directory does.
+
+- **`С_группировкой_по_брендам/`** — rows are grouped into a Brand → Group → Subgroup → article hierarchy with a subtotal row at each level (sums, recomputed weighted avg price, recomputed period-over-period %), using Excel's native collapsible row outline (matches the visual style of Ozon's own `ozon_management_*.xlsx` management report, minus the region-cluster level, which isn't tracked here).
+- **`Без_группировки/`** — flat one-row-per-article list, no Brand/Group/Subgroup subtotals, no outline/collapse. This is the original (pre-grouping) report layout, restored from git history (commit `37f1c0b`) as a separate variant rather than replacing the grouped one.
+
+Within each folder:
+- `weeks_report.py` — last 3 completed calendar weeks (Mon–Sun, MSK), one row per raw `offer_id` (SKU), no size/variant grouping.
+- `weeks_groups_report.py` — same weekly logic, but collapses size/variant suffixes (e.g. `-42`, `-XL`) into one base article via `clean_offer_id()`.
+- `months_report.py` — same monthly bucketing as `months_groups_report.py`, one row per raw `offer_id` (SKU), no size/variant grouping.
+- `months_groups_report.py` — same grouped-article logic as `weeks_groups_report.py` but bucketed into the last 3 completed calendar months.
 
 Each pair (weeks/months) follows the same split: the plain script keeps raw `offer_id` rows, the `_groups` script collapses size/variant suffixes via `clean_offer_id()`.
 
-Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the four scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
+Output filenames distinguish both axes (period, article grouping, and subtotal hierarchy) — the `Без_группировки` variants all end in `_Список.xlsx`, the `С_группировкой_по_брендам` variants don't:
 
-All four are independent, run-to-completion scripts (no shared module) — expect duplicated logic between them. When fixing a bug in one, check whether the same bug exists in the others.
+| Script | `С_группировкой_по_брендам/` output | `Без_группировки/` output |
+|---|---|---|
+| `weeks_report.py` | `Отчет_Продаж_Недели_Артикулы.xlsx` | `Отчет_Продаж_Недели_Артикулы_Список.xlsx` |
+| `weeks_groups_report.py` | `Отчет_Продаж_Недели_Группы.xlsx` | `Отчет_Продаж_Недели_Группы_Список.xlsx` |
+| `months_report.py` | `Отчет_Продаж_Месяцы_Артикулы.xlsx` | `Отчет_Продаж_Месяцы_Артикулы_Список.xlsx` |
+| `months_groups_report.py` | `Отчет_Продаж_Месяцы_Группы.xlsx` | `Отчет_Продаж_Месяцы_Группы_Список.xlsx` |
+
+Returns (`/v1/returns/list`) are intentionally not fetched or reported in any of the eight scripts — removed as dead functionality (data was aggregated but never surfaced in the Excel output). If this is needed again, don't reinvent it from scratch.
+
+All eight are independent, run-to-completion scripts (no shared module) — expect duplicated logic between them, both across script "kind" (weeks/months × articles/groups) and across the two folders. When fixing a bug in one, check whether the same bug exists in the others — in both folders.
 
 ## Data flow (per script)
 
