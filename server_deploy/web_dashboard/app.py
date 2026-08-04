@@ -1,0 +1,580 @@
+"""
+Веб-интерфейс для запуска report-скриптов JedaScripts по кнопке в браузере
+и скачивания готовых отчётов из reports_grouped/ и reports_flat/.
+
+Полностью независим от Node/PM2-процесса jeda-seller, который может быть
+запущен на этом же сервере — отдельный Python-процесс на своём порту.
+
+Ожидаемая структура репозитория (уже такая в JedaScripts):
+    JedaScripts/
+    ├── grouped_scripts/    -> reports_grouped/
+    ├── flat_scripts/       -> reports_flat/
+    ├── keys.env            (Ozon/1C credentials, читают сами report-скрипты)
+    └── web_dashboard/
+        ├── app.py          <- этот файл
+        ├── requirements.txt
+        └── .env            (свои креды для basic auth + порт, см. .env.example)
+
+BASE_DIR вычисляется на уровень выше этой папки — так же, как REPO_ROOT
+в самих report-скриптах — чтобы app.py видел grouped_scripts/flat_scripts/
+reports_grouped/reports_flat независимо от текущей рабочей директории запуска.
+"""
+
+import gzip
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+MSK = timezone(timedelta(hours=3))
+
+
+def today_msk():
+    return datetime.now(MSK).date().isoformat()
+
+from dotenv import load_dotenv
+from flask import Flask, Response, request, render_template_string, send_from_directory
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Полный stdout/stderr каждого запуска пишется сюда отдельным файлом
+# (создаётся при первом запуске, если ещё не существует)
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(LOGS_DIR, exist_ok=True)
+
+# Свои учётные данные (логин/пароль/порт) — отдельно от keys.env,
+# который читают report-скрипты для доступа к Ozon/1C
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
+BASIC_AUTH_USER = os.environ.get("BASIC_AUTH_USER", "jeda")
+BASIC_AUTH_PASSWORD = os.environ.get("BASIC_AUTH_PASSWORD", "change-me")
+WEB_PORT = int(os.environ.get("WEB_PORT", "8090"))
+
+# Явный whitelist "ключ -> (путь к скрипту, папка с результатом)".
+# Путь к запускаемому скрипту НИКОГДА не собирается из пользовательского
+# ввода напрямую — только через этот словарь, иначе возможен command injection.
+SCRIPTS = {
+    "grouped_weeks_articles":  ("grouped_scripts/weeks_report.py",         "reports_grouped"),
+    "grouped_weeks_groups":    ("grouped_scripts/weeks_groups_report.py",  "reports_grouped"),
+    "grouped_months_articles": ("grouped_scripts/months_report.py",        "reports_grouped"),
+    "grouped_months_groups":   ("grouped_scripts/months_groups_report.py", "reports_grouped"),
+    "flat_weeks_articles":     ("flat_scripts/weeks_report.py",            "reports_flat"),
+    "flat_weeks_groups":       ("flat_scripts/weeks_groups_report.py",     "reports_flat"),
+    "flat_months_articles":    ("flat_scripts/months_report.py",           "reports_flat"),
+    "flat_months_groups":      ("flat_scripts/months_groups_report.py",    "reports_flat"),
+}
+
+# Подписи для кнопок на странице
+LABELS = {
+    "grouped_weeks_articles":  "Недели · Артикулы",
+    "grouped_weeks_groups":    "Недели · Группы",
+    "grouped_months_articles": "Месяцы · Артикулы",
+    "grouped_months_groups":   "Месяцы · Группы",
+    "flat_weeks_articles":     "Недели · Артикулы",
+    "flat_weeks_groups":       "Недели · Группы",
+    "flat_months_articles":    "Месяцы · Артикулы",
+    "flat_months_groups":      "Месяцы · Группы",
+}
+
+# Подписи состояний для пилюли статуса на странице
+STATE_LABELS = {
+    "idle": "не запускался сегодня",
+    "running": "выполняется…",
+    "done": "готово",
+    "error": "ошибка",
+}
+
+# Статус последнего запуска каждого скрипта: idle / running / done / error.
+# started_at (unix-время) заполняется при запуске — от него /status считает,
+# сколько секунд уже идёт генерация, независимо от перезагрузок страницы в браузере.
+# finished_date (дата по МСК) — на какой день пришлось завершение; index()
+# показывает "готово"/"ошибка" только пока finished_date == сегодня, на следующий
+# день статус на экране сам "сбрасывается" на "не запускался сегодня" (см. index()).
+run_status = {
+    key: {"state": "idle", "message": "", "started_at": None, "log_file": None, "finished_date": None}
+    for key in SCRIPTS
+}
+run_lock = threading.Lock()
+
+app = Flask(__name__)
+
+
+@app.after_request
+def compress_html(response):
+    # У провайдера что-то виснет на крупных незашифрованных text/html-ответах
+    # (проверено: тот же контент по /download отдаётся мгновенно, а HTML-страница
+    # зависает после ~5.7 КБ) — сжимаем HTML через gzip, чтобы по сети шёл
+    # уже не обычный текст, а gzip-поток.
+    if (
+        response.content_type
+        and response.content_type.startswith("text/html")
+        and "gzip" in request.headers.get("Accept-Encoding", "")
+        and not response.direct_passthrough
+    ):
+        compressed = gzip.compress(response.get_data())
+        response.set_data(compressed)
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers["Content-Length"] = len(compressed)
+    return response
+
+
+def check_credentials(username, password):
+    return username == BASIC_AUTH_USER and password == BASIC_AUTH_PASSWORD
+
+
+@app.before_request
+def require_basic_auth():
+    auth = request.authorization
+    if not auth or not check_credentials(auth.username, auth.password):
+        return Response(
+            "Требуется авторизация", 401,
+            {"WWW-Authenticate": 'Basic realm="Jeda Reports"'},
+        )
+
+
+def write_log_file(key, periods, started_at, returncode, stdout, stderr, extra_note=""):
+    """Пишет полный лог одного запуска в отдельный файл в LOGS_DIR.
+    Лог появляется целиком по завершении запуска — построчного вывода
+    в реальном времени (пока скрипт ещё выполняется) это не даёт."""
+    timestamp = datetime.fromtimestamp(started_at).strftime("%Y%m%d_%H%M%S")
+    log_filename = f"{key}_{timestamp}.log"
+    log_path = os.path.join(LOGS_DIR, log_filename)
+    duration = round(time.time() - started_at)
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write(f"Скрипт: {SCRIPTS[key][0]}\n")
+        f.write(f"Периодов: {periods}\n")
+        f.write(f"Начало: {datetime.fromtimestamp(started_at).strftime('%d.%m.%Y %H:%M:%S')}\n")
+        f.write(f"Длительность: {duration} с\n")
+        f.write(f"Код возврата: {returncode}\n")
+        if extra_note:
+            f.write(f"Примечание: {extra_note}\n")
+        f.write("\n----- STDOUT -----\n")
+        f.write(stdout or "")
+        f.write("\n----- STDERR -----\n")
+        f.write(stderr or "")
+    return log_filename
+
+
+def run_script_in_background(key, periods):
+    """Запускает report-скрипт отдельным процессом и обновляет run_status.
+
+    periods передаётся скрипту первым аргументом командной строки —
+    это количество последних недель/месяцев, за которые строится отчёт
+    (сами скрипты используют значение по умолчанию 3, если аргумент не передан)."""
+    script_rel_path, _ = SCRIPTS[key]
+    script_abs_path = os.path.join(BASE_DIR, script_rel_path)
+    started_at = run_status[key]["started_at"]
+
+    try:
+        result = subprocess.run(
+            [sys.executable, script_abs_path, str(periods)],
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+            timeout=900,  # 15 минут с запасом на постраничные запросы к Ozon API
+        )
+        log_file = write_log_file(key, periods, started_at, result.returncode, result.stdout, result.stderr)
+        if result.returncode == 0:
+            run_status[key] = {"state": "done", "message": "", "started_at": None, "log_file": log_file, "finished_date": today_msk()}
+        else:
+            # В самом статусе — только хвост stderr, чтобы не раздувать ответ /status;
+            # полный вывод всегда есть в log_file
+            run_status[key] = {"state": "error", "message": result.stderr[-500:], "started_at": None, "log_file": log_file, "finished_date": today_msk()}
+    except subprocess.TimeoutExpired as exc:
+        log_file = write_log_file(
+            key, periods, started_at, "TIMEOUT",
+            exc.stdout or "", exc.stderr or "", extra_note="Превышен таймаут (15 мин)",
+        )
+        run_status[key] = {"state": "error", "message": "Превышен таймаут (15 мин)", "started_at": None, "log_file": log_file, "finished_date": today_msk()}
+    except Exception as exc:
+        log_file = write_log_file(key, periods, started_at, "EXCEPTION", "", str(exc))
+        run_status[key] = {"state": "error", "message": str(exc), "started_at": None, "log_file": log_file, "finished_date": today_msk()}
+
+
+@app.post("/run/<key>")
+def run(key):
+    if key not in SCRIPTS:
+        return {"error": "неизвестный скрипт"}, 404
+
+    body = request.get_json(silent=True) or {}
+    try:
+        periods = int(body.get("periods", 3))
+        if periods < 1 or periods > 52:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {"error": "количество периодов должно быть целым числом от 1 до 52"}, 400
+
+    with run_lock:
+        if run_status[key]["state"] == "running":
+            return {"error": "уже выполняется"}, 409
+        run_status[key] = {"state": "running", "message": "", "started_at": time.time(), "log_file": None, "finished_date": None}
+
+    # Сама генерация отчёта идёт в отдельном потоке, чтобы не держать
+    # HTTP-запрос открытым на всё время работы скрипта (может занимать минуты)
+    thread = threading.Thread(target=run_script_in_background, args=(key, periods), daemon=True)
+    thread.start()
+    return {"ok": True}
+
+
+@app.get("/status/<key>")
+def status(key):
+    if key not in SCRIPTS:
+        return {"error": "неизвестный скрипт"}, 404
+    entry = run_status[key]
+    elapsed = round(time.time() - entry["started_at"]) if entry["started_at"] else None
+    return {
+        "state": entry["state"],
+        "message": entry["message"],
+        "elapsed": elapsed,
+        "log_file": entry["log_file"],
+    }
+
+
+@app.get("/download/<folder>/<path:filename>")
+def download(folder, filename):
+    # send_from_directory сам защищает от path traversal (../../etc/passwd и т.п.)
+    if folder not in ("reports_grouped", "reports_flat"):
+        return "Not found", 404
+    return send_from_directory(os.path.join(BASE_DIR, folder), filename, as_attachment=True)
+
+
+def list_log_files():
+    files = []
+    for name in os.listdir(LOGS_DIR):
+        full_path = os.path.join(LOGS_DIR, name)
+        if not os.path.isfile(full_path) or not name.endswith(".log"):
+            continue
+        files.append({
+            "name": name,
+            "size_kb": round(os.path.getsize(full_path) / 1024, 1),
+            "modified": datetime.fromtimestamp(os.path.getmtime(full_path)).strftime("%d.%m.%Y %H:%M:%S"),
+        })
+    files.sort(key=lambda f: f["modified"], reverse=True)
+    return files
+
+
+@app.get("/logs")
+def logs_page():
+    return render_template_string(LOGS_TEMPLATE, logs=list_log_files())
+
+
+@app.get("/logs/<filename>")
+def view_log(filename):
+    # Обычный <filename> (без path:) — Flask сам не пропустит в нём "/",
+    # так что выйти за пределы LOGS_DIR через ../ не получится
+    if not filename.endswith(".log"):
+        return "Not found", 404
+    return send_from_directory(LOGS_DIR, filename, mimetype="text/plain")
+
+
+def list_report_files():
+    files = []
+    for folder in ("reports_grouped", "reports_flat"):
+        directory = os.path.join(BASE_DIR, folder)
+        if not os.path.isdir(directory):
+            continue
+        for name in os.listdir(directory):
+            full_path = os.path.join(directory, name)
+            if not os.path.isfile(full_path):
+                continue
+            files.append({
+                "name": name,
+                "folder": folder,
+                "size_kb": round(os.path.getsize(full_path) / 1024, 1),
+                "modified": datetime.fromtimestamp(os.path.getmtime(full_path)).strftime("%d.%m.%Y %H:%M"),
+            })
+    files.sort(key=lambda f: f["modified"], reverse=True)
+    return files
+
+
+@app.get("/")
+def index():
+    # "Готово"/"ошибка" видны весь день (по МСК), на следующий день при первом
+    # заходе статус на экране сам "сбрасывается" на "не запускался сегодня" —
+    # сам run_status при этом не трогаем, меняем только то, что показываем.
+    # Полная история запусков и ошибок всегда доступна на /logs.
+    today = today_msk()
+    display_status = {
+        key: entry if entry["state"] == "running" or entry["finished_date"] == today
+        else {"state": "idle", "message": "", "started_at": None, "log_file": None, "finished_date": None}
+        for key, entry in run_status.items()
+    }
+    return render_template_string(
+        PAGE_TEMPLATE,
+        scripts=SCRIPTS,
+        labels=LABELS,
+        files=list_report_files(),
+        status=display_status,
+        STATE_LABELS=STATE_LABELS,
+    )
+
+
+PAGE_TEMPLATE = """
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Jeda Отчеты</title>
+<style>
+  :root {
+    --paper: #eaede7;
+    --paper-raised: #f4f6f1;
+    --ink: #1f2a24;
+    --ink-soft: #4c5850;
+    --line: #c7cdbf;
+    --accent: #b85c2b;
+    --accent-ink: #fff7ef;
+    --good: #2f7d4f;
+    --good-bg: #e2ecdf;
+    --bad: #b23a32;
+    --bad-bg: #f3dfdb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #12160f;
+      --paper-raised: #1a201a;
+      --ink: #dfe6d8;
+      --ink-soft: #98a393;
+      --line: #313a2f;
+      --accent: #e08a4d;
+      --accent-ink: #241207;
+      --good: #5cbb80;
+      --good-bg: #17281d;
+      --bad: #e07a71;
+      --bad-bg: #2c1917;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: ui-sans-serif, "Segoe UI", system-ui, sans-serif;
+    max-width: 900px; margin: 40px auto; padding: 0 20px;
+    background: var(--paper); color: var(--ink);
+  }
+  h1 { font-family: ui-serif, Georgia, "Times New Roman", serif; font-weight: 600; letter-spacing: -0.01em; }
+  h2 {
+    font-family: ui-serif, Georgia, serif; font-size: 18px; font-weight: 600;
+    border-bottom: 1px solid var(--line); padding-bottom: 6px;
+  }
+  a { color: var(--accent); }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .card { background: var(--paper-raised); border: 1px solid var(--line); border-radius: 4px; padding: 14px 16px; }
+  .card strong { font-size: 14.5px; }
+  .card small {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 11.5px; color: var(--ink-soft); display: block; margin: 4px 0 10px; word-break: break-all;
+  }
+  .card .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .card input[type="number"] {
+    width: 56px; background: var(--paper); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 3px; padding: 2px 6px;
+  }
+  button {
+    cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 600;
+    border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink);
+    padding: 6px 14px; border-radius: 3px;
+  }
+  button:disabled { cursor: progress; opacity: 0.6; }
+  table {
+    width: 100%; border-collapse: collapse; margin-top: 24px;
+    background: var(--paper-raised); border: 1px solid var(--line); border-radius: 4px;
+    overflow: hidden; font-size: 13px;
+  }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-soft); }
+  td:first-child { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+
+  .state {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; padding: 3px 10px; border-radius: 999px;
+    background: var(--paper); color: var(--ink-soft); white-space: nowrap;
+    border: 1px solid var(--line);
+  }
+  .state .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-soft); flex: none; }
+  .state.running { background: var(--paper-raised); color: var(--accent); border-color: var(--accent); }
+  .state.running .dot { background: var(--accent); animation: state-pulse 1s ease-in-out infinite; }
+  .state.done { background: var(--good-bg); color: var(--good); border-color: var(--good); }
+  .state.done .dot { background: var(--good); }
+  .state.error { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); cursor: help; }
+  .state.error .dot { background: var(--bad); }
+  @keyframes state-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+  @media (prefers-reduced-motion: reduce) {
+    .state.running .dot { animation: none; }
+  }
+</style>
+</head>
+<body>
+  <h1>Jeda Отчеты</h1>
+  <p><a href="/logs">Логи запусков →</a></p>
+
+  <h2>С группировкой (Brand → Group → Subgroup)</h2>
+  <div class="grid">
+  {% for key, pair in scripts.items() if pair[1] == 'reports_grouped' %}
+    <div class="card">
+      <strong>{{ labels[key] }}</strong>
+      <small>{{ pair[0] }}</small>
+      <div class="row">
+        <label>Кол-во {% if 'weeks' in key %}недель{% else %}месяцев{% endif %}:
+          <input type="number" id="periods-{{ key }}" value="3" min="1" max="52">
+        </label>
+      </div>
+      <div class="row">
+        <button id="btn-{{ key }}" onclick="runScript('{{ key }}')" {% if status[key].state == 'running' %}disabled{% endif %}>Запустить</button>
+        <span class="state {{ status[key].state }}" id="state-{{ key }}">
+          <span class="dot"></span><span class="label">{{ STATE_LABELS[status[key].state] }}</span>
+        </span>
+      </div>
+    </div>
+  {% endfor %}
+  </div>
+
+  <h2>Без группировки</h2>
+  <div class="grid">
+  {% for key, pair in scripts.items() if pair[1] == 'reports_flat' %}
+    <div class="card">
+      <strong>{{ labels[key] }}</strong>
+      <small>{{ pair[0] }}</small>
+      <div class="row">
+        <label>Кол-во {% if 'weeks' in key %}недель{% else %}месяцев{% endif %}:
+          <input type="number" id="periods-{{ key }}" value="3" min="1" max="52">
+        </label>
+      </div>
+      <div class="row">
+        <button id="btn-{{ key }}" onclick="runScript('{{ key }}')" {% if status[key].state == 'running' %}disabled{% endif %}>Запустить</button>
+        <span class="state {{ status[key].state }}" id="state-{{ key }}">
+          <span class="dot"></span><span class="label">{{ STATE_LABELS[status[key].state] }}</span>
+        </span>
+      </div>
+    </div>
+  {% endfor %}
+  </div>
+
+  <h2>Готовые файлы</h2>
+  <table>
+    <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th></tr>
+    {% for f in files %}
+    <tr>
+      <td>{{ f.name }}</td>
+      <td>{{ f.folder }}</td>
+      <td>{{ f.modified }}</td>
+      <td>{{ f.size_kb }} КБ</td>
+      <td><a href="/download/{{ f.folder }}/{{ f.name }}">Скачать</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+
+<script>
+function setState(key, cls, text, title) {
+  const el = document.getElementById('state-' + key);
+  el.className = 'state ' + cls;
+  el.querySelector('.label').textContent = text;
+  el.title = title || '';
+}
+
+function runScript(key) {
+  const periods = document.getElementById('periods-' + key).value;
+  const btn = document.getElementById('btn-' + key);
+  btn.disabled = true;
+  setState(key, 'running', 'запускается…');
+
+  fetch('/run/' + key, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({periods: parseInt(periods, 10)}),
+  })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        btn.disabled = false;
+        setState(key, 'error', 'ошибка', d.error);
+        return;
+      }
+      poll(key);
+    });
+}
+
+function poll(key) {
+  fetch('/status/' + key).then(r => r.json()).then(d => {
+    if (d.state === 'running') {
+      const secs = d.elapsed != null ? d.elapsed : 0;
+      setState(key, 'running', `выполняется… ${secs} с`);
+      setTimeout(() => poll(key), 1500);
+    } else {
+      document.getElementById('btn-' + key).disabled = false;
+      if (d.state === 'done') {
+        setState(key, 'done', 'готово');
+        setTimeout(() => location.reload(), 700);
+      } else if (d.state === 'error') {
+        setState(key, 'error', 'ошибка (наведите для деталей)', d.message);
+      }
+    }
+  });
+}
+
+// Если на странице уже что-то в статусе "выполняется" (например, после
+// перезагрузки браузера) — сразу подхватываем опрос и блокируем кнопку.
+document.querySelectorAll('.state.running').forEach(el => {
+  const key = el.id.replace('state-', '');
+  document.getElementById('btn-' + key).disabled = true;
+  poll(key);
+});
+</script>
+</body>
+</html>
+"""
+
+
+LOGS_TEMPLATE = """
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Логи — Jeda Отчеты</title>
+<style>
+  :root {
+    --paper: #eaede7; --paper-raised: #f4f6f1; --ink: #1f2a24; --ink-soft: #4c5850; --line: #c7cdbf; --accent: #b85c2b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #12160f; --paper-raised: #1a201a; --ink: #dfe6d8; --ink-soft: #98a393; --line: #313a2f; --accent: #e08a4d; }
+  }
+  body {
+    font-family: ui-sans-serif, "Segoe UI", system-ui, sans-serif;
+    max-width: 900px; margin: 40px auto; padding: 0 20px;
+    background: var(--paper); color: var(--ink);
+  }
+  h1 { font-family: ui-serif, Georgia, serif; font-weight: 600; }
+  a { color: var(--accent); }
+  table {
+    width: 100%; border-collapse: collapse; margin-top: 16px;
+    background: var(--paper-raised); border: 1px solid var(--line); border-radius: 4px; overflow: hidden;
+  }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-soft); }
+  td:first-child { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <p><a href="/">← Назад к отчётам</a></p>
+  <h1>Логи запусков</h1>
+  <table>
+    <tr><th>Файл</th><th>Дата запуска</th><th>Размер</th><th></th></tr>
+    {% for f in logs %}
+    <tr>
+      <td>{{ f.name }}</td>
+      <td>{{ f.modified }}</td>
+      <td>{{ f.size_kb }} КБ</td>
+      <td><a href="/logs/{{ f.name }}" target="_blank">Открыть</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if not logs %}<p>Пока ни один отчёт не запускался.</p>{% endif %}
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    # Для быстрой проверки локально/на сервере. Для боевого запуска через
+    # systemd лучше использовать gunicorn (см. README-инструкцию по деплою).
+    app.run(host="0.0.0.0", port=WEB_PORT)

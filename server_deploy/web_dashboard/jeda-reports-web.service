@@ -1,0 +1,20 @@
+[Unit]
+Description=Jeda Reports Web
+After=network.target
+
+[Service]
+User=mike
+WorkingDirectory=/home/mike/JedaScripts/web_dashboard
+EnvironmentFile=/home/mike/JedaScripts/web_dashboard/.env
+# Ровно 1 воркер: run_status хранится в памяти процесса, а не во внешнем
+# хранилище — при нескольких воркерах опрос /status мог попасть на "чужой"
+# процесс, который не в курсе, что скрипт уже завершился (баг с обновлением
+# страницы только вручную). Т.к. запросы у нас быстрые (фоновая генерация
+# идёт в отдельном потоке, не блокируя обработку HTTP), один синхронный
+# воркер справляется без проблем.
+ExecStart=/home/mike/JedaScripts/web_dashboard/venv/bin/gunicorn -w 1 -b 0.0.0.0:9000 --timeout 900 app:app
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

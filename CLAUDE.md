@@ -45,6 +45,16 @@ All eight are independent, run-to-completion scripts (no shared module) — expe
 - `keys.env` (gitignored, not committed) holds `CLIENT_ID`, `API_KEY` (Ozon Seller API), and `LOGIN`, `PASSWORD` (1C basic auth). Never print or log these values.
 - The 1C endpoint is a fixed internal URL (`http://ts.jedatools.ru:8080/...`) reachable only from the appropriate network — API calls will fail outside it.
 
+## Server deployment (`server_deploy/`)
+
+`server_deploy/` is a **deployment snapshot**, not a separate project — it holds a second copy of the same eight report scripts (`server_deploy/grouped_scripts/`, `server_deploy/flat_scripts/`) plus a Flask web dashboard (`server_deploy/web_dashboard/`) meant to be uploaded as-is to a server (e.g. `bo.jedatools.ru`) so reports can be triggered from a browser button instead of a local terminal.
+
+The only difference from the root `grouped_scripts/`/`flat_scripts/` copies: each script's `WEEKS_COUNT` (still named that even in the months scripts) is overridable via an optional first CLI argument (`python3 weeks_report.py 5` → last 5 weeks instead of the default 3), so the dashboard can pass a user-chosen period count. `REPO_ROOT` resolution, output folders, and everything else is unchanged and still resolves relative to `server_deploy/` as its own root (so `server_deploy/keys.env`, `server_deploy/reports_grouped/`, `server_deploy/reports_flat/` are separate from the root ones).
+
+**This duplicates all eight scripts a second time on top of the existing grouped/flat duplication** — a bug fixed in `grouped_scripts/weeks_report.py` will NOT automatically be fixed in `server_deploy/grouped_scripts/weeks_report.py`, and vice versa. When touching report logic (not just the CLI-arg parametrization), check all four locations, not just two.
+
+`server_deploy/web_dashboard/app.py` runs independently of whatever else is on the deployment server (e.g. an unrelated Node/PM2 process serving other things) — its own venv, own port, own systemd unit (`jeda-reports-web.service`, not committed to run anywhere by default).
+
 ## Conventions
 
 - Comments and prints are in Russian; keep new comments/output consistent with that.
