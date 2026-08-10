@@ -64,6 +64,7 @@ SCRIPTS = {
     "flat_weeks_groups":       ("flat_scripts/weeks_groups_report.py",     "reports_flat"),
     "flat_months_articles":    ("flat_scripts/months_report.py",           "reports_flat"),
     "flat_months_groups":      ("flat_scripts/months_groups_report.py",    "reports_flat"),
+    "turnover":                ("turnover_scripts/turnover_report.py",     "reports_turnover"),
 }
 
 # Подписи для кнопок на странице
@@ -76,7 +77,20 @@ LABELS = {
     "flat_weeks_groups":       "Недели · Группы",
     "flat_months_articles":    "Месяцы · Артикулы",
     "flat_months_groups":      "Месяцы · Группы",
+    "turnover":                "Оборачиваемость",
 }
+
+# Отчет об оборачиваемости берет 2 колонки из отчетов Ozon, которые нельзя
+# получить через API (см. комментарии в turnover_scripts/turnover_report.py) —
+# их обязан вручную скачать и загрузить через дашборд человек перед запуском.
+# ключ формы -> (подпапка в reports_turnover_input, подстрока для поиска в имени
+# файла — та же самая, которую ищет сам turnover_report.py, и человекочитаемая подпись).
+TURNOVER_UPLOADS = {
+    "price_file":   ("Шаблон для обновления цен", "Шаблон для обновления цен"),
+    "storage_file": ("Стоимость размещения", "Стоимость размещения по товарам на складе Ozon"),
+}
+TURNOVER_INPUT_DIR = os.path.join(BASE_DIR, "reports_turnover_input")
+os.makedirs(TURNOVER_INPUT_DIR, exist_ok=True)
 
 # Подписи состояний для пилюли статуса на странице
 STATE_LABELS = {
@@ -144,7 +158,7 @@ def write_log_file(key, periods, started_at, returncode, stdout, stderr, extra_n
     duration = round(time.time() - started_at)
     with open(log_path, "w", encoding="utf-8") as f:
         f.write(f"Скрипт: {SCRIPTS[key][0]}\n")
-        f.write(f"Периодов: {periods}\n")
+        f.write(f"Периодов: {periods if periods is not None else 'не применимо (окно 7 дней зафиксировано в скрипте)'}\n")
         f.write(f"Начало: {datetime.fromtimestamp(started_at).strftime('%d.%m.%Y %H:%M:%S')}\n")
         f.write(f"Длительность: {duration} с\n")
         f.write(f"Код возврата: {returncode}\n")
@@ -162,14 +176,20 @@ def run_script_in_background(key, periods):
 
     periods передаётся скрипту первым аргументом командной строки —
     это количество последних недель/месяцев, за которые строится отчёт
-    (сами скрипты используют значение по умолчанию 3, если аргумент не передан)."""
+    (сами скрипты используют значение по умолчанию 3, если аргумент не передан).
+    Для turnover_report.py (нет понятия "периодов" — окно всегда последние
+    7 дней) periods передаётся как None, и аргумент командной строки не добавляется."""
     script_rel_path, _ = SCRIPTS[key]
     script_abs_path = os.path.join(BASE_DIR, script_rel_path)
     started_at = run_status[key]["started_at"]
 
+    cmd = [sys.executable, script_abs_path]
+    if periods is not None:
+        cmd.append(str(periods))
+
     try:
         result = subprocess.run(
-            [sys.executable, script_abs_path, str(periods)],
+            cmd,
             cwd=BASE_DIR,
             capture_output=True,
             text=True,
@@ -218,6 +238,55 @@ def run(key):
     return {"ok": True}
 
 
+def save_turnover_upload(field_name, match_substring, label):
+    """Сохраняет один загруженный вручную файл (шаблон цен / стоимость размещения)
+    в TURNOVER_INPUT_DIR — оттуда его читает turnover_report.py (ищет файл по
+    той же подстроке в имени, см. раздел 6/7 самого скрипта).
+
+    Перед сохранением удаляет прежние файлы с той же подстрокой в имени, чтобы
+    в папке всегда лежала ровно одна (последняя загруженная) версия и скрипт
+    не мог случайно подхватить устаревший файл прошлой недели."""
+    file = request.files.get(field_name)
+    if not file or not file.filename:
+        return None, f"Файл «{label}» не загружен"
+
+    # os.path.basename режет любые ../ и разделители путей — без secure_filename,
+    # чтобы не потерять кириллицу в названии (она нужна turnover_report.py для поиска)
+    filename = os.path.basename(file.filename.replace("\\", "/"))
+    if not filename.lower().endswith(".xlsx"):
+        return None, f"Файл «{label}» должен быть в формате .xlsx"
+    if match_substring not in filename:
+        return None, f"Похоже, это не тот файл — в названии должно быть «{match_substring}»"
+
+    for existing in os.listdir(TURNOVER_INPUT_DIR):
+        if match_substring in existing:
+            os.remove(os.path.join(TURNOVER_INPUT_DIR, existing))
+
+    save_path = os.path.join(TURNOVER_INPUT_DIR, filename)
+    file.save(save_path)
+    return filename, None
+
+
+@app.post("/run/turnover")
+def run_turnover():
+    with run_lock:
+        if run_status["turnover"]["state"] == "running":
+            return {"error": "уже выполняется"}, 409
+        # Помечаем running сразу под локом, чтобы два параллельных клика/запроса
+        # не загрузили файлы и не запустили скрипт дважды одновременно
+        run_status["turnover"] = {"state": "running", "message": "", "started_at": time.time(), "log_file": None, "finished_date": None}
+
+    for field_name, (match_substring, label) in TURNOVER_UPLOADS.items():
+        _, error = save_turnover_upload(field_name, match_substring, label)
+        if error:
+            run_status["turnover"] = {"state": "idle", "message": "", "started_at": None, "log_file": None, "finished_date": None}
+            return {"error": error}, 400
+
+    thread = threading.Thread(target=run_script_in_background, args=("turnover", None), daemon=True)
+    thread.start()
+    return {"ok": True}
+
+
 @app.get("/status/<key>")
 def status(key):
     if key not in SCRIPTS:
@@ -235,7 +304,7 @@ def status(key):
 @app.get("/download/<folder>/<path:filename>")
 def download(folder, filename):
     # send_from_directory сам защищает от path traversal (../../etc/passwd и т.п.)
-    if folder not in ("reports_grouped", "reports_flat"):
+    if folder not in ("reports_grouped", "reports_flat", "reports_turnover"):
         return "Not found", 404
     return send_from_directory(os.path.join(BASE_DIR, folder), filename, as_attachment=True)
 
@@ -271,7 +340,7 @@ def view_log(filename):
 
 def list_report_files():
     files = []
-    for folder in ("reports_grouped", "reports_flat"):
+    for folder in ("reports_grouped", "reports_flat", "reports_turnover"):
         directory = os.path.join(BASE_DIR, folder)
         if not os.path.isdir(directory):
             continue
@@ -450,6 +519,30 @@ PAGE_TEMPLATE = """
   {% endfor %}
   </div>
 
+  <h2>Оборачиваемость</h2>
+  <div class="grid">
+    <div class="card" style="grid-column: 1 / -1;">
+      <strong>{{ labels['turnover'] }}</strong>
+      <small>{{ scripts['turnover'][0] }}</small>
+      <div class="row" style="gap: 20px; align-items: flex-start;">
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
+          Шаблон для обновления цен (.xlsx)
+          <input type="file" id="turnover-price-file" accept=".xlsx">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
+          Стоимость размещения по товарам на складе (.xlsx)
+          <input type="file" id="turnover-storage-file" accept=".xlsx">
+        </label>
+      </div>
+      <div class="row">
+        <button id="btn-turnover" onclick="runTurnover()" disabled>Запустить</button>
+        <span class="state {{ status['turnover'].state }}" id="state-turnover">
+          <span class="dot"></span><span class="label">{{ STATE_LABELS[status['turnover'].state] }}</span>
+        </span>
+      </div>
+    </div>
+  </div>
+
   <h2>Готовые файлы</h2>
   <table>
     <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th></tr>
@@ -501,7 +594,15 @@ function poll(key) {
       setState(key, 'running', `выполняется… ${secs} с`);
       setTimeout(() => poll(key), 1500);
     } else {
-      document.getElementById('btn-' + key).disabled = false;
+      if (key === 'turnover') {
+        // после запуска требуем заново выбрать оба файла — не даём случайно
+        // повторно отправить файлы прошлой недели
+        document.getElementById('turnover-price-file').value = '';
+        document.getElementById('turnover-storage-file').value = '';
+        updateTurnoverButton();
+      } else {
+        document.getElementById('btn-' + key).disabled = false;
+      }
       if (d.state === 'done') {
         setState(key, 'done', 'готово');
         setTimeout(() => location.reload(), 700);
@@ -512,11 +613,51 @@ function poll(key) {
   });
 }
 
+function updateTurnoverButton() {
+  const btn = document.getElementById('btn-turnover');
+  if (btn.dataset.running === '1') return; // не трогаем состояние, пока идёт запуск
+  const priceFile = document.getElementById('turnover-price-file').files[0];
+  const storageFile = document.getElementById('turnover-storage-file').files[0];
+  btn.disabled = !(priceFile && storageFile);
+}
+
+function runTurnover() {
+  const priceFile = document.getElementById('turnover-price-file').files[0];
+  const storageFile = document.getElementById('turnover-storage-file').files[0];
+  if (!priceFile || !storageFile) return;
+
+  const btn = document.getElementById('btn-turnover');
+  btn.disabled = true;
+  btn.dataset.running = '1';
+  setState('turnover', 'running', 'загрузка файлов…');
+
+  const formData = new FormData();
+  formData.append('price_file', priceFile);
+  formData.append('storage_file', storageFile);
+
+  fetch('/run/turnover', { method: 'POST', body: formData })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        btn.dataset.running = '0';
+        setState('turnover', 'error', 'ошибка', d.error);
+        updateTurnoverButton();
+        return;
+      }
+      poll('turnover');
+    });
+}
+
+document.getElementById('turnover-price-file').addEventListener('change', updateTurnoverButton);
+document.getElementById('turnover-storage-file').addEventListener('change', updateTurnoverButton);
+
 // Если на странице уже что-то в статусе "выполняется" (например, после
 // перезагрузки браузера) — сразу подхватываем опрос и блокируем кнопку.
 document.querySelectorAll('.state.running').forEach(el => {
   const key = el.id.replace('state-', '');
-  document.getElementById('btn-' + key).disabled = true;
+  const btn = document.getElementById('btn-' + key);
+  btn.disabled = true;
+  if (key === 'turnover') btn.dataset.running = '1';
   poll(key);
 });
 </script>
