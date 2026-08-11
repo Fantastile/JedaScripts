@@ -80,8 +80,19 @@ def read_manual_report_columns(path, usecols, header_markers, column_names, shee
       2) Количество строк шапки над данными у Ozon плавает (то 1 строка, то 3-4 —
          с доп. пояснениями), поэтому строка начала данных ищется по факту наличия
          ожидаемого текста заголовка (header_markers) в каждой колонке, а не по
-         фиксированному номеру строки."""
-    raw = pd.read_excel(path, sheet_name=sheet_name, usecols=usecols, engine="calamine", header=None)
+         фиксированному номеру строки.
+
+    Если в файле в принципе меньше колонок, чем нужные буквы (например, скачали не
+    тот вариант отчета на странице Ozon) — падаем с понятным сообщением, а не сырым
+    pandas ParserError."""
+    try:
+        raw = pd.read_excel(path, sheet_name=sheet_name, usecols=usecols, engine="calamine", header=None)
+    except Exception as exc:
+        print(f"\n[!!!] Не удалось прочитать колонки '{usecols}' из файла {os.path.basename(path)}.")
+        print("      Похоже, это не тот отчет/вкладка на странице Ozon (структура файла не совпадает "
+              "с ожидаемой) — перескачайте отчет заново по тем же шагам, что и раньше.")
+        print(f"      Техническая причина: {exc}")
+        raise SystemExit(1)
 
     data_start_row = 0
     for col_idx, marker in enumerate(header_markers):
