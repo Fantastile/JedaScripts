@@ -16,13 +16,13 @@ print("=" * 60)
 # чтобы keys.env и папка с отчетом находились независимо от рабочей директории запуска
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-print("[1/9] Загрузка настроек и ключей из keys.env...")
+print("[1/10] Загрузка настроек и ключей из keys.env...")
 load_dotenv(os.path.join(REPO_ROOT, 'keys.env'))
 CLIENT_ID = os.getenv("CLIENT_ID")
 API_KEY = os.getenv("API_KEY")
 LOGIN = os.getenv("LOGIN")
 PASSWORD = os.getenv("PASSWORD")
-print(f"[1/9] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID else 'ОТСУТСТВУЕТ'}, "
+print(f"[1/10] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID else 'ОТСУТСТВУЕТ'}, "
       f"API_KEY: {'есть' if API_KEY else 'ОТСУТСТВУЕТ'}, "
       f"LOGIN: {'есть' if LOGIN else 'ОТСУТСТВУЕТ'})")
 
@@ -110,7 +110,7 @@ def read_manual_report_columns(path, usecols, header_markers, column_names, shee
 # ==========================================
 # 2. СПИСОК АРТИКУЛОВ ИЗ OZON
 # ==========================================
-print("[2/9] Запрос списка товаров из Ozon (постранично)...")
+print("[2/10] Запрос списка товаров из Ozon (постранично)...")
 offer_ids = []
 payload = {"filter": {"visibility": "ALL"}, "last_id": "", "limit": 1000}
 page = 0
@@ -127,12 +127,12 @@ while True:
     else:
         break
 
-print(f"[2/9] Итого артикулов из Ozon: {len(offer_ids)}")
+print(f"[2/10] Итого артикулов из Ozon: {len(offer_ids)}")
 
 # ==========================================
 # 3. НАЗВАНИЯ ТОВАРОВ ИЗ OZON
 # ==========================================
-print("[3/9] Запрос названий карточек товаров из Ozon (пачками)...")
+print("[3/10] Запрос названий карточек товаров из Ozon (пачками)...")
 ozon_names_map = {}
 BATCH_SIZE = 500
 for i in range(0, len(offer_ids), BATCH_SIZE):
@@ -145,7 +145,7 @@ for i in range(0, len(offer_ids), BATCH_SIZE):
             ozon_names_map[offer_id] = item.get('name', '')
     print(f"  [Ozon] Пачка {i // BATCH_SIZE + 1}: получено {len(items)} названий (всего: {len(ozon_names_map)})")
 
-print(f"[3/9] Получено названий: {len(ozon_names_map)} из {len(offer_ids)} артикулов.")
+print(f"[3/10] Получено названий: {len(ozon_names_map)} из {len(offer_ids)} артикулов.")
 
 # ==========================================
 # 4. ТЕКУЩИЙ ОСТАТОК НА СКЛАДАХ FBO
@@ -153,7 +153,7 @@ print(f"[3/9] Получено названий: {len(ozon_names_map)} из {len
 # Метод /v4/product/info/stocks отдает остатки только по FBS/rFBS схеме,
 # для FBO официальная документация Ozon указывает отдельный отчет по складам:
 # /v2/analytics/stock_on_warehouses (строка на каждый склад, суммируем по артикулу).
-print("[4/9] Запрос текущих остатков FBO по складам (постранично)...")
+print("[4/10] Запрос текущих остатков FBO по складам (постранично)...")
 stock_fbo_map = {}
 offset = 0
 limit = 1000
@@ -175,12 +175,12 @@ while True:
         break
     offset += limit
 
-print(f"[4/9] Текущий остаток FBO получен для {len(stock_fbo_map)} артикулов.")
+print(f"[4/10] Текущий остаток FBO получен для {len(stock_fbo_map)} артикулов.")
 
 # ==========================================
 # 5. ЗАКАЗАНО ЗА ПОСЛЕДНИЕ 7 ДНЕЙ (FBO)
 # ==========================================
-print("[5/9] Расчет границ последних 7 полных дней (МСК)...")
+print("[5/10] Расчет границ последних 7 полных дней (МСК)...")
 tz_moscow = timezone(timedelta(hours=3))
 
 # ВРЕМЕННО НА ПЕРИОД РАЗРАБОТКИ: фиксированный период 22.07-30.07, чтобы совпадать
@@ -198,7 +198,7 @@ else:
 
 period_since = period_start_msk.strftime('%Y-%m-%dT00:00:00+03:00')
 period_to = period_end_msk.strftime('%Y-%m-%dT23:59:59+03:00')
-print(f"[5/9] Период заказов: {period_since} .. {period_to}")
+print(f"[5/10] Период заказов: {period_since} .. {period_to}")
 
 orders_last_period_map = {}
 
@@ -226,10 +226,10 @@ def collect_period_orders(path: str, label: str):
             break
 
 
-print("[5/9] Запрос отправлений FBO за последние 7 дней...")
+print("[5/10] Запрос отправлений FBO за последние 7 дней...")
 collect_period_orders(URL_INFO_FBO, "FBO")
 
-print(f"[5/9] Заказы за последние 7 дней (FBO) посчитаны для {len(orders_last_period_map)} артикулов.")
+print(f"[5/10] Заказы за последние 7 дней (FBO) посчитаны для {len(orders_last_period_map)} артикулов.")
 
 # ==========================================
 # 6. СТОИМОСТЬ РАЗМЕЩЕНИЯ (РУЧНАЯ ВЫГРУЗКА ИЗ OZON)
@@ -240,7 +240,7 @@ print(f"[5/9] Заказы за последние 7 дней (FBO) посчит
 # товарам на складе Ozon" скачивается вручную из личного кабинета Ozon и кладется
 # в reports_turnover_input/ перед запуском скрипта. Берем из него колонки
 # D (Артикул, ключ сопоставления), H, P и R.
-print("[6/9] Поиск отчета о стоимости размещения (ручная выгрузка из Ozon)...")
+print("[6/10] Поиск отчета о стоимости размещения (ручная выгрузка из Ozon)...")
 manual_reports_dir = os.path.join(REPO_ROOT, "reports_turnover_input")
 os.makedirs(manual_reports_dir, exist_ok=True)
 
@@ -258,7 +258,7 @@ if not storage_report_candidates:
 else:
     storage_report_filename = storage_report_candidates[-1]
     storage_report_path = os.path.join(manual_reports_dir, storage_report_filename)
-    print(f"[6/9] Использую файл: {storage_report_filename}")
+    print(f"[6/10] Использую файл: {storage_report_filename}")
 
     storage_df = read_manual_report_columns(
         storage_report_path,
@@ -275,7 +275,7 @@ else:
             "Платное хранение, шт": storage_row["Платное хранение, шт"],
             "Дней до платного хранения": storage_row["Дней до платного хранения"],
         }
-    print(f"[6/9] Загружено {len(storage_map)} позиций из отчета о размещении.")
+    print(f"[6/10] Загружено {len(storage_map)} позиций из отчета о размещении.")
 
 # ==========================================
 # 7. ЦЕНЫ OZON (РУЧНАЯ ВЫГРУЗКА ШАБЛОНА ДЛЯ ОБНОВЛЕНИЯ ЦЕН)
@@ -289,7 +289,7 @@ price_end_col = f"Цена Озон {period_end_msk.strftime('%d.%m')}"
 days_left_start_col = f"На какое кол-во дней хватит товара {period_start_msk.strftime('%d.%m')}"
 days_left_end_col = f"На какое кол-во дней хватит товара {period_end_msk.strftime('%d.%m')}"
 
-print("[7/9] Поиск шаблона цен (ручная выгрузка из Ozon)...")
+print("[7/10] Поиск шаблона цен (ручная выгрузка из Ozon)...")
 price_report_candidates = sorted(
     (f for f in os.listdir(manual_reports_dir)
      if "Шаблон для обновления цен" in f and f.endswith(".xlsx") and not f.startswith("~$")),
@@ -304,7 +304,7 @@ if not price_report_candidates:
 else:
     price_report_filename = price_report_candidates[-1]
     price_report_path = os.path.join(manual_reports_dir, price_report_filename)
-    print(f"[7/9] Использую файл: {price_report_filename}")
+    print(f"[7/10] Использую файл: {price_report_filename}")
 
     price_df = read_manual_report_columns(
         price_report_path,
@@ -316,15 +316,58 @@ else:
     price_df["Цена"] = price_df["Цена"].fillna(0)
     for _, price_row in price_df.iterrows():
         price_map[str(price_row["Артикул"])] = price_row["Цена"]
-    print(f"[7/9] Загружено {len(price_map)} цен из шаблона.")
+    print(f"[7/10] Загружено {len(price_map)} цен из шаблона.")
 
 # ==========================================
-# 8. ЗАГРУЗКА КАТАЛОГА ИЗ 1С И СОПОСТАВЛЕНИЕ
+# 8. ОТЧЕТ ЗА ПРОШЛУЮ НЕДЕЛЮ (НЕОБЯЗАТЕЛЬНО) — ДЛЯ КОЛОНОК НАЧАЛА ПЕРИОДА
 # ==========================================
-print("[8/9] Запрос каталога из 1C...")
+# Необязательная ручная загрузка: свой же Отчет_Оборачиваемость_*.xlsx за прошлую
+# неделю (тот, что этот скрипт сгенерировал в прошлый раз). Берем из него цену и
+# "На какое кол-во дней хватит товара" на конец ТОГО периода — это и есть начало
+# текущего периода. Если файла нет — колонки начала периода остаются нулевыми,
+# как и раньше (ничего не ломается, это чисто дополнительная функциональность).
+print("[8/10] Поиск отчета за прошлую неделю (необязательно)...")
+previous_report_candidates = sorted(
+    (f for f in os.listdir(manual_reports_dir)
+     if "Отчет_Оборачиваемость" in f and f.endswith(".xlsx") and not f.startswith("~$")),
+    key=lambda f: os.path.getmtime(os.path.join(manual_reports_dir, f)),
+)
+
+previous_period_map = {}
+if not previous_report_candidates:
+    print("[8/10] Отчет за прошлую неделю не загружен — колонки начала периода останутся нулевыми.")
+else:
+    previous_report_filename = previous_report_candidates[-1]
+    previous_report_path = os.path.join(manual_reports_dir, previous_report_filename)
+    print(f"[8/10] Использую файл: {previous_report_filename}")
+
+    previous_df = pd.read_excel(previous_report_path)
+    price_cols = [c for c in previous_df.columns if isinstance(c, str) and c.startswith("Цена Озон ")]
+    days_left_cols = [c for c in previous_df.columns
+                       if isinstance(c, str) and c.startswith("На какое кол-во дней хватит товара ")]
+
+    if not price_cols or not days_left_cols or "Артикул" not in previous_df.columns:
+        print("[!!!] В файле прошлого отчета не нашлись ожидаемые колонки — пропускаю, "
+              "колонки начала периода останутся нулевыми.")
+    else:
+        # Оба списка колонок в файле идут в порядке "начало периода, конец периода" —
+        # берем последнюю (конец ТОГО периода = начало текущего).
+        prev_price_col = price_cols[-1]
+        prev_days_left_col = days_left_cols[-1]
+        for _, prev_row in previous_df.iterrows():
+            previous_period_map[str(prev_row["Артикул"])] = {
+                "price": prev_row[prev_price_col],
+                "days_left": prev_row[prev_days_left_col],
+            }
+        print(f"[8/10] Загружено {len(previous_period_map)} позиций из прошлого отчета.")
+
+# ==========================================
+# 9. ЗАГРУЗКА КАТАЛОГА ИЗ 1С И СОПОСТАВЛЕНИЕ
+# ==========================================
+print("[9/10] Запрос каталога из 1C...")
 request_result_1C = post_1C(LOGIN, PASSWORD)
 items_info_from_1C = request_result_1C[0]['Stocks']
-print(f"[8/9] Получено {len(items_info_from_1C)} позиций из 1C.")
+print(f"[9/10] Получено {len(items_info_from_1C)} позиций из 1C.")
 
 stocks_1C_map = {}
 for stock_item in items_info_from_1C:
@@ -355,7 +398,14 @@ for offer_id in offer_ids:
     rrc_raw = stock_1C.get('CenaRRC', '')
     rrc = float(rrc_raw.replace(',', '.')) if rrc_raw else 0
 
-    old_price = 0  # столбец пока пустой (заполняется нулями), см. раздел 7
+    previous_period_info = previous_period_map.get(offer_id, {})
+    old_price = previous_period_info.get("price", 0)
+    if pd.isna(old_price):
+        old_price = 0
+    days_left_start = previous_period_info.get("days_left", 0)
+    if isinstance(days_left_start, float) and pd.isna(days_left_start):
+        days_left_start = 0
+
     new_price = price_map.get(offer_id, 0)
     price_diff = new_price - old_price
     price_pct = ((new_price - old_price) / old_price * 100) if old_price else 0
@@ -383,7 +433,7 @@ for offer_id in offer_ids:
         price_end_col: new_price,
         "Изменение цены": price_diff,
         "Изменение цены в %": price_pct,
-        days_left_start_col: 0,
+        days_left_start_col: days_left_start,
         days_left_end_col: days_left_end,
         "Себестоимость": cost_price,
         "Себестоимость проданных": sold_cost_value,
@@ -392,14 +442,14 @@ for offer_id in offer_ids:
     })
 
 rows.sort(key=lambda r: r["Артикул"])
-print(f"[8/9] Сопоставлено с 1C: {len(rows)} из {len(offer_ids)} артикулов "
+print(f"[9/10] Сопоставлено с 1C: {len(rows)} из {len(offer_ids)} артикулов "
       f"(исключено как отсутствующие в 1C: {skipped_count}, "
       f"исключено с нулевым остатком и заказами: {empty_count}).")
 
 # ==========================================
-# 9. ГЕНЕРАЦИЯ EXCEL-ОТЧЕТА
+# 10. ГЕНЕРАЦИЯ EXCEL-ОТЧЕТА
 # ==========================================
-print("[9/9] Формирование Excel-отчета...")
+print("[10/10] Формирование Excel-отчета...")
 df = pd.DataFrame(rows, columns=[
     "Артикул", "Название", "Категория", "Остаток FBO", "Количество заказов FBO",
     "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
@@ -407,7 +457,7 @@ df = pd.DataFrame(rows, columns=[
     days_left_start_col, days_left_end_col,
     "Себестоимость", "Себестоимость проданных", "Остаток по себестоимости", "РРЦ",
 ])
-print(f"[9/9] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
+print(f"[10/10] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
 
 reports_dir = os.path.join(REPO_ROOT, "reports_turnover")
 os.makedirs(reports_dir, exist_ok=True)
@@ -415,10 +465,10 @@ period_range_label = f"{period_start_msk.strftime('%d.%m')}-{period_end_msk.strf
 output_filename = os.path.join(reports_dir, f"Отчет_Оборачиваемость_{period_range_label}.xlsx")
 
 try:
-    print(f"[9/9] Запись данных в файл: {output_filename}...")
+    print(f"[10/10] Запись данных в файл: {output_filename}...")
     df.to_excel(output_filename, index=False)
 
-    print("[9/9] Оформление шапки и стилей Excel...")
+    print("[10/10] Оформление шапки и стилей Excel...")
     import openpyxl
     from openpyxl.styles import Font, Alignment, Border, Side
 

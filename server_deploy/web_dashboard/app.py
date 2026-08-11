@@ -80,14 +80,18 @@ LABELS = {
     "turnover":                "Оборачиваемость",
 }
 
-# Отчет об оборачиваемости берет 2 колонки из отчетов Ozon, которые нельзя
+# Отчет об оборачиваемости берет часть колонок из отчетов Ozon, которые нельзя
 # получить через API (см. комментарии в turnover_scripts/turnover_report.py) —
 # их обязан вручную скачать и загрузить через дашборд человек перед запуском.
-# ключ формы -> (подпапка в reports_turnover_input, подстрока для поиска в имени
-# файла — та же самая, которую ищет сам turnover_report.py, и человекочитаемая подпись).
+# ключ формы -> (подстрока для поиска в имени файла — та же самая, которую ищет
+# сам turnover_report.py, человекочитаемая подпись, обязателен ли файл).
+# Отчет за прошлую неделю необязателен — это собственный прошлый вывод скрипта
+# (Отчет_Оборачиваемость_*.xlsx), которым заполняются колонки начала периода;
+# без него turnover_report.py просто оставляет их нулевыми.
 TURNOVER_UPLOADS = {
-    "price_file":   ("Шаблон для обновления цен", "Шаблон для обновления цен"),
-    "storage_file": ("Стоимость размещения", "Стоимость размещения по товарам на складе Ozon"),
+    "price_file":    ("Шаблон для обновления цен", "Шаблон для обновления цен", True),
+    "storage_file":  ("Стоимость размещения", "Стоимость размещения по товарам на складе Ozon", True),
+    "previous_file": ("Отчет_Оборачиваемость", "Отчет за прошлую неделю", False),
 }
 TURNOVER_INPUT_DIR = os.path.join(BASE_DIR, "reports_turnover_input")
 os.makedirs(TURNOVER_INPUT_DIR, exist_ok=True)
@@ -238,17 +242,23 @@ def run(key):
     return {"ok": True}
 
 
-def save_turnover_upload(field_name, match_substring, label):
-    """Сохраняет один загруженный вручную файл (шаблон цен / стоимость размещения)
-    в TURNOVER_INPUT_DIR — оттуда его читает turnover_report.py (ищет файл по
-    той же подстроке в имени, см. раздел 6/7 самого скрипта).
+def save_turnover_upload(field_name, match_substring, label, required):
+    """Сохраняет один загруженный вручную файл в TURNOVER_INPUT_DIR — оттуда его
+    читает turnover_report.py (ищет файл по той же подстроке в имени, см. разделы
+    6/7/8 самого скрипта).
 
     Перед сохранением удаляет прежние файлы с той же подстрокой в имени, чтобы
     в папке всегда лежала ровно одна (последняя загруженная) версия и скрипт
-    не мог случайно подхватить устаревший файл прошлой недели."""
+    не мог случайно подхватить устаревший файл прошлой недели.
+
+    Для необязательных полей (required=False) отсутствие файла — не ошибка:
+    просто ничего не делаем и оставляем в папке то, что уже там было (например,
+    отчет за прошлую неделю можно один раз загрузить и переиспользовать)."""
     file = request.files.get(field_name)
     if not file or not file.filename:
-        return None, f"Файл «{label}» не загружен"
+        if required:
+            return None, f"Файл «{label}» не загружен"
+        return None, None
 
     # os.path.basename режет любые ../ и разделители путей — без secure_filename,
     # чтобы не потерять кириллицу в названии (она нужна turnover_report.py для поиска)
@@ -276,8 +286,8 @@ def run_turnover():
         # не загрузили файлы и не запустили скрипт дважды одновременно
         run_status["turnover"] = {"state": "running", "message": "", "started_at": time.time(), "log_file": None, "finished_date": None}
 
-    for field_name, (match_substring, label) in TURNOVER_UPLOADS.items():
-        _, error = save_turnover_upload(field_name, match_substring, label)
+    for field_name, (match_substring, label, required) in TURNOVER_UPLOADS.items():
+        _, error = save_turnover_upload(field_name, match_substring, label, required)
         if error:
             run_status["turnover"] = {"state": "idle", "message": "", "started_at": None, "log_file": None, "finished_date": None}
             return {"error": error}, 400
@@ -533,6 +543,10 @@ PAGE_TEMPLATE = """
           Стоимость размещения по товарам на складе (.xlsx)
           <input type="file" id="turnover-storage-file" accept=".xlsx">
         </label>
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
+          Отчет за прошлую неделю (.xlsx, необязательно)
+          <input type="file" id="turnover-previous-file" accept=".xlsx">
+        </label>
       </div>
       <div class="row">
         <button id="btn-turnover" onclick="runTurnover()" disabled>Запустить</button>
@@ -595,10 +609,13 @@ function poll(key) {
       setTimeout(() => poll(key), 1500);
     } else {
       if (key === 'turnover') {
-        // после запуска требуем заново выбрать оба файла — не даём случайно
-        // повторно отправить файлы прошлой недели
+        // после запуска требуем заново выбрать оба обязательных файла — не даём
+        // случайно повторно отправить файлы прошлой недели. Необязательный файл
+        // (отчет за прошлую неделю) тоже сбрасываем — если не выбрать заново,
+        // скрипт просто переиспользует то, что уже лежит в reports_turnover_input/.
         document.getElementById('turnover-price-file').value = '';
         document.getElementById('turnover-storage-file').value = '';
+        document.getElementById('turnover-previous-file').value = '';
         updateTurnoverButton();
       } else {
         document.getElementById('btn-' + key).disabled = false;
@@ -631,9 +648,12 @@ function runTurnover() {
   btn.dataset.running = '1';
   setState('turnover', 'running', 'загрузка файлов…');
 
+  const previousFile = document.getElementById('turnover-previous-file').files[0];
+
   const formData = new FormData();
   formData.append('price_file', priceFile);
   formData.append('storage_file', storageFile);
+  if (previousFile) formData.append('previous_file', previousFile);
 
   fetch('/run/turnover', { method: 'POST', body: formData })
     .then(r => r.json())
