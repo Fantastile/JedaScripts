@@ -538,8 +538,8 @@ PAGE_TEMPLATE = """
       <small>{{ scripts['turnover'][0] }}</small>
       <div class="row" id="turnover-uploads" style="gap: 20px; align-items: flex-start;">
         {% for field_name, (marker, label, required) in turnover_uploads.items() %}
-        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; max-width: 220px;">
-          {{ label }} (.xlsx{% if not required %}, необязательно{% endif %})
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; width: 200px;">
+          <span style="min-height: 30px;">{{ label }} (.xlsx{% if not required %}, необязательно{% endif %})</span>
           <input type="file" id="turnover-{{ field_name }}" accept=".xlsx"
                  data-marker="{{ marker }}" data-required="{{ 'true' if required else 'false' }}">
           <span class="field-error" id="turnover-{{ field_name }}-error"></span>
