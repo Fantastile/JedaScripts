@@ -1,6 +1,7 @@
 import requests
 import pandas as pd
 import os
+import time
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 
@@ -32,21 +33,28 @@ URL_STOCK_ON_WAREHOUSES = '/v2/analytics/stock_on_warehouses'
 URL_INFO_FBO = '/v3/posting/fbo/list'
 
 
-def ozon_post(client_id: str, api_key: str, path: str, payload: dict) -> dict:
+def ozon_post(client_id: str, api_key: str, path: str, payload: dict, max_retries: int = 5) -> dict:
     headers = {
         "Client-Id": client_id,
         "Api-Key": api_key,
         "Content-Type": "application/json",
     }
     url = f"{OZON_BASE_URL}{path}"
-    resp = requests.post(url, headers=headers, json=payload)
-    if not resp.ok:
-        print(f"\n[!!!] Ошибка Ozon API на пути {path}")
-        print(f"Статус-код: {resp.status_code}")
-        print(f"Ответ сервера: {resp.text}")
-        print("-" * 40)
-    resp.raise_for_status()
-    return resp.json()
+    for attempt in range(1, max_retries + 1):
+        resp = requests.post(url, headers=headers, json=payload)
+        if resp.status_code == 429 and attempt < max_retries:
+            wait_seconds = attempt * 2  # 2, 4, 6, 8 c — Ozon отдает лимит "запросов в секунду"
+            print(f"    [!] 429 Too Many Requests на {path}, жду {wait_seconds} с и пробую снова "
+                  f"(попытка {attempt}/{max_retries})...")
+            time.sleep(wait_seconds)
+            continue
+        if not resp.ok:
+            print(f"\n[!!!] Ошибка Ozon API на пути {path}")
+            print(f"Статус-код: {resp.status_code}")
+            print(f"Ответ сервера: {resp.text}")
+            print("-" * 40)
+        resp.raise_for_status()
+        return resp.json()
 
 
 def post_1C(login: str, password: str):
@@ -59,6 +67,33 @@ def post_1C(login: str, password: str):
     resp.raise_for_status()
     print(f"[API <<] 1C -> статус {resp.status_code}")
     return resp.json()
+
+
+def read_manual_report_columns(path, usecols, header_markers, column_names, sheet_name=0, header_search_rows=10):
+    """Читает несколько колонок вручную скачанного Ozon-отчета по буквам столбцов.
+
+    Устойчиво к двум проблемам, реально встреченным в файлах из личного кабинета Ozon:
+      1) engine="calamine" вместо openpyxl по умолчанию — не валидирует строго по схеме
+         OOXML, поэтому переживает файлы с невалидными атрибутами (например numFmtID
+         вместо numFmtId, border style="none"), которые Excel открывает нормально,
+         а openpyxl — падает с "could not read stylesheet".
+      2) Количество строк шапки над данными у Ozon плавает (то 1 строка, то 3-4 —
+         с доп. пояснениями), поэтому строка начала данных ищется по факту наличия
+         ожидаемого текста заголовка (header_markers) в каждой колонке, а не по
+         фиксированному номеру строки."""
+    raw = pd.read_excel(path, sheet_name=sheet_name, usecols=usecols, engine="calamine", header=None)
+
+    data_start_row = 0
+    for col_idx, marker in enumerate(header_markers):
+        for row_idx in range(min(header_search_rows, len(raw))):
+            cell_value = raw.iat[row_idx, col_idx]
+            if isinstance(cell_value, str) and marker in cell_value:
+                data_start_row = max(data_start_row, row_idx + 1)
+                break
+
+    df = raw.iloc[data_start_row:].reset_index(drop=True)
+    df.columns = column_names
+    return df
 
 
 # ==========================================
@@ -199,8 +234,9 @@ manual_reports_dir = os.path.join(REPO_ROOT, "reports_turnover_input")
 os.makedirs(manual_reports_dir, exist_ok=True)
 
 storage_report_candidates = sorted(
-    f for f in os.listdir(manual_reports_dir)
-    if "Стоимость размещения" in f and f.endswith(".xlsx") and not f.startswith("~$")
+    (f for f in os.listdir(manual_reports_dir)
+     if "Стоимость размещения" in f and f.endswith(".xlsx") and not f.startswith("~$")),
+    key=lambda f: os.path.getmtime(os.path.join(manual_reports_dir, f)),
 )
 
 storage_map = {}
@@ -213,13 +249,12 @@ else:
     storage_report_path = os.path.join(manual_reports_dir, storage_report_filename)
     print(f"[6/9] Использую файл: {storage_report_filename}")
 
-    storage_df = pd.read_excel(storage_report_path, usecols="D,H,P,R")
-    storage_df.columns = [
-        "Артикул",
-        "Прогноз размещения до конца месяца",
-        "Платное хранение, шт",
-        "Дней до платного хранения",
-    ]
+    storage_df = read_manual_report_columns(
+        storage_report_path,
+        usecols="D,H,P,R",
+        header_markers=["Артикул", "Прогноз стоимости размещения", "Платно, шт", "Дней до первой платности"],
+        column_names=["Артикул", "Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"],
+    )
     storage_df[["Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"]] = (
         storage_df[["Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"]].fillna(0)
     )
@@ -245,8 +280,9 @@ days_left_end_col = f"На какое кол-во дней хватит това
 
 print("[7/9] Поиск шаблона цен (ручная выгрузка из Ozon)...")
 price_report_candidates = sorted(
-    f for f in os.listdir(manual_reports_dir)
-    if "Шаблон для обновления цен" in f and f.endswith(".xlsx") and not f.startswith("~$")
+    (f for f in os.listdir(manual_reports_dir)
+     if "Шаблон для обновления цен" in f and f.endswith(".xlsx") and not f.startswith("~$")),
+    key=lambda f: os.path.getmtime(os.path.join(manual_reports_dir, f)),
 )
 
 price_map = {}
@@ -259,8 +295,13 @@ else:
     price_report_path = os.path.join(manual_reports_dir, price_report_filename)
     print(f"[7/9] Использую файл: {price_report_filename}")
 
-    price_df = pd.read_excel(price_report_path, sheet_name="Товары и цены", usecols="A,S")
-    price_df.columns = ["Артикул", "Цена"]
+    price_df = read_manual_report_columns(
+        price_report_path,
+        usecols="A,S",
+        header_markers=["Артикул", "Цена с учетом акции"],
+        column_names=["Артикул", "Цена"],
+        sheet_name="Товары и цены",
+    )
     price_df["Цена"] = price_df["Цена"].fillna(0)
     for _, price_row in price_df.iterrows():
         price_map[str(price_row["Артикул"])] = price_row["Цена"]

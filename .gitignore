@@ -221,3 +221,6 @@ __marimo__/
 keys.env
 .DS_Store
 *.xlsx
+
+# Сохранённая сессия браузера (куки/токены Ozon Seller) — равносильна логину в аккаунт
+ozon_session/
