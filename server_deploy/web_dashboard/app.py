@@ -387,6 +387,7 @@ def index():
         files=list_report_files(),
         status=display_status,
         STATE_LABELS=STATE_LABELS,
+        turnover_uploads=TURNOVER_UPLOADS,
     )
 
 
@@ -449,6 +450,7 @@ PAGE_TEMPLATE = """
     width: 56px; background: var(--paper); color: var(--ink);
     border: 1px solid var(--line); border-radius: 3px; padding: 2px 6px;
   }
+  .field-error { font-size: 11px; color: var(--bad); min-height: 14px; }
   button {
     cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 600;
     border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink);
@@ -534,19 +536,15 @@ PAGE_TEMPLATE = """
     <div class="card" style="grid-column: 1 / -1;">
       <strong>{{ labels['turnover'] }}</strong>
       <small>{{ scripts['turnover'][0] }}</small>
-      <div class="row" style="gap: 20px; align-items: flex-start;">
-        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
-          Шаблон для обновления цен (.xlsx)
-          <input type="file" id="turnover-price-file" accept=".xlsx">
+      <div class="row" id="turnover-uploads" style="gap: 20px; align-items: flex-start;">
+        {% for field_name, (marker, label, required) in turnover_uploads.items() %}
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; max-width: 220px;">
+          {{ label }} (.xlsx{% if not required %}, необязательно{% endif %})
+          <input type="file" id="turnover-{{ field_name }}" accept=".xlsx"
+                 data-marker="{{ marker }}" data-required="{{ 'true' if required else 'false' }}">
+          <span class="field-error" id="turnover-{{ field_name }}-error"></span>
         </label>
-        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
-          Стоимость размещения по товарам на складе (.xlsx)
-          <input type="file" id="turnover-storage-file" accept=".xlsx">
-        </label>
-        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
-          Отчет за прошлую неделю (.xlsx, необязательно)
-          <input type="file" id="turnover-previous-file" accept=".xlsx">
-        </label>
+        {% endfor %}
       </div>
       <div class="row">
         <button id="btn-turnover" onclick="runTurnover()" disabled>Запустить</button>
@@ -609,13 +607,13 @@ function poll(key) {
       setTimeout(() => poll(key), 1500);
     } else {
       if (key === 'turnover') {
-        // после запуска требуем заново выбрать оба обязательных файла — не даём
+        // после запуска требуем заново выбрать обязательные файлы — не даём
         // случайно повторно отправить файлы прошлой недели. Необязательный файл
         // (отчет за прошлую неделю) тоже сбрасываем — если не выбрать заново,
         // скрипт просто переиспользует то, что уже лежит в reports_turnover_input/.
-        document.getElementById('turnover-price-file').value = '';
-        document.getElementById('turnover-storage-file').value = '';
-        document.getElementById('turnover-previous-file').value = '';
+        document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
+          input.value = '';
+        });
         updateTurnoverButton();
       } else {
         document.getElementById('btn-' + key).disabled = false;
@@ -630,30 +628,54 @@ function poll(key) {
   });
 }
 
+function validateTurnoverFile(input) {
+  // Проверяем название файла в момент выбора — та же логика, что и на сервере
+  // (save_turnover_upload), но сразу, без ожидания клика по "Запустить" и без
+  // похода на сервер. Возвращает true/false и пишет сообщение в соседний span.
+  const errorEl = document.getElementById(input.id + '-error');
+  const file = input.files[0];
+  errorEl.textContent = '';
+
+  if (!file) return true; // отсутствие необязательного файла - не ошибка на этом уровне
+
+  if (!file.name.toLowerCase().endsWith('.xlsx')) {
+    errorEl.textContent = 'Должен быть файл .xlsx';
+    return false;
+  }
+  const marker = input.dataset.marker;
+  if (marker && !file.name.includes(marker)) {
+    errorEl.textContent = `Похоже, не тот файл — в названии должно быть «${marker}»`;
+    return false;
+  }
+  return true;
+}
+
 function updateTurnoverButton() {
   const btn = document.getElementById('btn-turnover');
   if (btn.dataset.running === '1') return; // не трогаем состояние, пока идёт запуск
-  const priceFile = document.getElementById('turnover-price-file').files[0];
-  const storageFile = document.getElementById('turnover-storage-file').files[0];
-  btn.disabled = !(priceFile && storageFile);
+  let allOk = true;
+  document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
+    const fileOk = validateTurnoverFile(input);
+    const required = input.dataset.required === 'true';
+    if (!fileOk || (required && !input.files[0])) allOk = false;
+  });
+  btn.disabled = !allOk;
 }
 
 function runTurnover() {
-  const priceFile = document.getElementById('turnover-price-file').files[0];
-  const storageFile = document.getElementById('turnover-storage-file').files[0];
-  if (!priceFile || !storageFile) return;
-
   const btn = document.getElementById('btn-turnover');
   btn.disabled = true;
   btn.dataset.running = '1';
   setState('turnover', 'running', 'загрузка файлов…');
 
-  const previousFile = document.getElementById('turnover-previous-file').files[0];
-
   const formData = new FormData();
-  formData.append('price_file', priceFile);
-  formData.append('storage_file', storageFile);
-  if (previousFile) formData.append('previous_file', previousFile);
+  document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
+    const file = input.files[0];
+    if (file) {
+      const fieldName = input.id.replace('turnover-', '');
+      formData.append(fieldName, file);
+    }
+  });
 
   fetch('/run/turnover', { method: 'POST', body: formData })
     .then(r => r.json())
@@ -668,8 +690,9 @@ function runTurnover() {
     });
 }
 
-document.getElementById('turnover-price-file').addEventListener('change', updateTurnoverButton);
-document.getElementById('turnover-storage-file').addEventListener('change', updateTurnoverButton);
+document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
+  input.addEventListener('change', updateTurnoverButton);
+});
 
 // Если на странице уже что-то в статусе "выполняется" (например, после
 // перезагрузки браузера) — сразу подхватываем опрос и блокируем кнопку.
