@@ -96,6 +96,12 @@ TURNOVER_UPLOADS = {
 TURNOVER_INPUT_DIR = os.path.join(BASE_DIR, "reports_turnover_input")
 os.makedirs(TURNOVER_INPUT_DIR, exist_ok=True)
 
+# "Тестовый запуск" (см. run_script_in_background) кладёт результат в
+# "<папка>_test" рядом с обычной — те же 3 папки результатов, с суффиксом.
+TEST_FOLDER_SUFFIX = "_test"
+REPORT_OUTPUT_FOLDERS = tuple(sorted(set(pair[1] for pair in SCRIPTS.values())))
+ALLOWED_REPORT_FOLDERS = REPORT_OUTPUT_FOLDERS + tuple(f + TEST_FOLDER_SUFFIX for f in REPORT_OUTPUT_FOLDERS)
+
 # Подписи состояний для пилюли статуса на странице
 STATE_LABELS = {
     "idle": "не запускался сегодня",
@@ -175,21 +181,61 @@ def write_log_file(key, periods, started_at, returncode, stdout, stderr, extra_n
     return log_filename
 
 
-def run_script_in_background(key, periods):
+def snapshot_folder(directory):
+    """Имя файла -> mtime для всех файлов в папке (для diff'а до/после запуска).
+    Папка может ещё не существовать (например reports_turnover при первом
+    запуске) — тогда просто пустой снимок."""
+    if not os.path.isdir(directory):
+        return {}
+    return {
+        name: os.path.getmtime(os.path.join(directory, name))
+        for name in os.listdir(directory)
+        if os.path.isfile(os.path.join(directory, name))
+    }
+
+
+def move_new_files_to_test_folder(directory, before_snapshot):
+    """Переносит файлы, появившиеся или изменившиеся в directory за время
+    запуска (сравнение с before_snapshot), в соседнюю папку "<folder>_test".
+    Возвращает список перенесённых имён файлов."""
+    after_snapshot = snapshot_folder(directory)
+    changed = [
+        name for name, mtime in after_snapshot.items()
+        if name not in before_snapshot or mtime != before_snapshot[name]
+    ]
+    if not changed:
+        return []
+
+    test_dir = directory.rstrip("/") + TEST_FOLDER_SUFFIX
+    os.makedirs(test_dir, exist_ok=True)
+    for name in changed:
+        os.replace(os.path.join(directory, name), os.path.join(test_dir, name))
+    return changed
+
+
+def run_script_in_background(key, periods, is_test=False):
     """Запускает report-скрипт отдельным процессом и обновляет run_status.
 
     periods передаётся скрипту первым аргументом командной строки —
     это количество последних недель/месяцев, за которые строится отчёт
     (сами скрипты используют значение по умолчанию 3, если аргумент не передан).
     Для turnover_report.py (нет понятия "периодов" — окно всегда последние
-    7 дней) periods передаётся как None, и аргумент командной строки не добавляется."""
-    script_rel_path, _ = SCRIPTS[key]
+    7 дней) periods передаётся как None, и аргумент командной строки не добавляется.
+
+    is_test=True: перед запуском снимаем список файлов в папке результата,
+    после успешного завершения переносим всё новое/изменившееся в соседнюю
+    папку "<folder>_test" — сами report-скрипты не знают о тестовом режиме
+    и ничего для этого менять в них не нужно."""
+    script_rel_path, output_folder_name = SCRIPTS[key]
     script_abs_path = os.path.join(BASE_DIR, script_rel_path)
+    output_dir = os.path.join(BASE_DIR, output_folder_name)
     started_at = run_status[key]["started_at"]
 
     cmd = [sys.executable, script_abs_path]
     if periods is not None:
         cmd.append(str(periods))
+
+    before_snapshot = snapshot_folder(output_dir) if is_test else None
 
     try:
         result = subprocess.run(
@@ -199,7 +245,11 @@ def run_script_in_background(key, periods):
             text=True,
             timeout=900,  # 15 минут с запасом на постраничные запросы к Ozon API
         )
-        log_file = write_log_file(key, periods, started_at, result.returncode, result.stdout, result.stderr)
+        extra_note = ""
+        if is_test and result.returncode == 0:
+            moved = move_new_files_to_test_folder(output_dir, before_snapshot)
+            extra_note = f"Тестовый запуск — перенесено в {output_folder_name}{TEST_FOLDER_SUFFIX}/: {', '.join(moved) or 'нет новых файлов'}"
+        log_file = write_log_file(key, periods, started_at, result.returncode, result.stdout, result.stderr, extra_note=extra_note)
         if result.returncode == 0:
             run_status[key] = {"state": "done", "message": "", "started_at": None, "log_file": log_file, "finished_date": today_msk()}
         else:
@@ -229,6 +279,7 @@ def run(key):
             raise ValueError
     except (TypeError, ValueError):
         return {"error": "количество периодов должно быть целым числом от 1 до 52"}, 400
+    is_test = bool(body.get("is_test", False))
 
     with run_lock:
         if run_status[key]["state"] == "running":
@@ -237,7 +288,7 @@ def run(key):
 
     # Сама генерация отчёта идёт в отдельном потоке, чтобы не держать
     # HTTP-запрос открытым на всё время работы скрипта (может занимать минуты)
-    thread = threading.Thread(target=run_script_in_background, args=(key, periods), daemon=True)
+    thread = threading.Thread(target=run_script_in_background, args=(key, periods, is_test), daemon=True)
     thread.start()
     return {"ok": True}
 
@@ -292,7 +343,8 @@ def run_turnover():
             run_status["turnover"] = {"state": "idle", "message": "", "started_at": None, "log_file": None, "finished_date": None}
             return {"error": error}, 400
 
-    thread = threading.Thread(target=run_script_in_background, args=("turnover", None), daemon=True)
+    is_test = request.form.get("is_test") == "true"
+    thread = threading.Thread(target=run_script_in_background, args=("turnover", None, is_test), daemon=True)
     thread.start()
     return {"ok": True}
 
@@ -314,14 +366,14 @@ def status(key):
 @app.get("/download/<folder>/<path:filename>")
 def download(folder, filename):
     # send_from_directory сам защищает от path traversal (../../etc/passwd и т.п.)
-    if folder not in ("reports_grouped", "reports_flat", "reports_turnover"):
+    if folder not in ALLOWED_REPORT_FOLDERS:
         return "Not found", 404
     return send_from_directory(os.path.join(BASE_DIR, folder), filename, as_attachment=True)
 
 
 @app.post("/delete/<folder>/<path:filename>")
 def delete_report(folder, filename):
-    if folder not in ("reports_grouped", "reports_flat", "reports_turnover"):
+    if folder not in ALLOWED_REPORT_FOLDERS:
         return {"error": "неизвестная папка"}, 404
 
     directory = os.path.realpath(os.path.join(BASE_DIR, folder))
@@ -368,7 +420,7 @@ def view_log(filename):
 
 def list_report_files():
     files = []
-    for folder in ("reports_grouped", "reports_flat", "reports_turnover"):
+    for folder in ALLOWED_REPORT_FOLDERS:
         directory = os.path.join(BASE_DIR, folder)
         if not os.path.isdir(directory):
             continue
@@ -379,6 +431,7 @@ def list_report_files():
             files.append({
                 "name": name,
                 "folder": folder,
+                "is_test": folder.endswith(TEST_FOLDER_SUFFIX),
                 "size_kb": round(os.path.getsize(full_path) / 1024, 1),
                 "modified": datetime.fromtimestamp(os.path.getmtime(full_path)).strftime("%d.%m.%Y %H:%M"),
             })
@@ -498,6 +551,11 @@ PAGE_TEMPLATE = """
   .state.error { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); cursor: help; }
   .state.error .dot { background: var(--bad); }
   .delete-link { color: var(--bad); }
+  .test-badge {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em;
+    background: var(--paper); color: var(--ink-soft); border: 1px solid var(--line);
+    border-radius: 3px; padding: 1px 5px;
+  }
   @keyframes state-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
   @media (prefers-reduced-motion: reduce) {
     .state.running .dot { animation: none; }
@@ -579,7 +637,7 @@ PAGE_TEMPLATE = """
     <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th><th></th></tr>
     {% for f in files %}
     <tr>
-      <td>{{ f.name }}</td>
+      <td>{{ f.name }} {% if f.is_test %}<span class="test-badge">тест</span>{% endif %}</td>
       <td>{{ f.folder }}</td>
       <td>{{ f.modified }}</td>
       <td>{{ f.size_kb }} КБ</td>
@@ -598,7 +656,16 @@ function setState(key, cls, text, title) {
   el.title = title || '';
 }
 
+function askIsTest() {
+  return confirm(
+    'Это тестовый запуск?\n\n' +
+    'OK — тестовый (результат уйдёт в отдельную папку "..._test", не попадёт в обычный список готовых файлов)\n' +
+    'Отмена — рабочий (обычный отчёт)'
+  );
+}
+
 function runScript(key) {
+  const isTest = askIsTest();
   const periods = document.getElementById('periods-' + key).value;
   const btn = document.getElementById('btn-' + key);
   btn.disabled = true;
@@ -607,7 +674,7 @@ function runScript(key) {
   fetch('/run/' + key, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({periods: parseInt(periods, 10)}),
+    body: JSON.stringify({periods: parseInt(periods, 10), is_test: isTest}),
   })
     .then(r => r.json())
     .then(d => {
@@ -684,6 +751,7 @@ function updateTurnoverButton() {
 }
 
 function runTurnover() {
+  const isTest = askIsTest();
   const btn = document.getElementById('btn-turnover');
   btn.disabled = true;
   btn.dataset.running = '1';
@@ -697,6 +765,7 @@ function runTurnover() {
       formData.append(fieldName, file);
     }
   });
+  formData.append('is_test', isTest ? 'true' : 'false');
 
   fetch('/run/turnover', { method: 'POST', body: formData })
     .then(r => r.json())
