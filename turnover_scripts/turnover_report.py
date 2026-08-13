@@ -1,6 +1,7 @@
 import requests
 import pandas as pd
 import os
+import re
 import time
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
@@ -67,6 +68,17 @@ def post_1C(login: str, password: str):
     resp.raise_for_status()
     print(f"[API <<] 1C -> статус {resp.status_code}")
     return resp.json()
+
+
+def clean_offer_id(raw_id: str) -> str:
+    """Схлопывает размерные/вариантные суффиксы артикула в один базовый артикул
+    (например AB-123-42, AB-123-XL -> AB-123) — та же логика, что в
+    grouped_scripts/weeks_groups_report.py, чтобы отчет об оборачиваемости
+    группировал разные размеры одного товара в одну строку."""
+    if not raw_id:
+        return ""
+    pattern = r'-(\d+[A-Za-z]+|[A-Za-z]+|\d{2})$'
+    return re.sub(pattern, '', raw_id)
 
 
 def read_manual_report_columns(path, usecols, header_markers, column_names, sheet_name=0, header_search_rows=10):
@@ -355,6 +367,10 @@ else:
         prev_price_col = price_cols[-1]
         prev_days_left_col = days_left_cols[-1]
         for _, prev_row in previous_df.iterrows():
+            # Строки-категории/подытоги старого отчета не имеют собственного
+            # артикула — пропускаем, ищем совпадения только по реальным артикулам.
+            if pd.isna(prev_row["Артикул"]):
+                continue
             previous_period_map[str(prev_row["Артикул"])] = {
                 "price": prev_row[prev_price_col],
                 "days_left": prev_row[prev_days_left_col],
@@ -362,8 +378,12 @@ else:
         print(f"[8/10] Загружено {len(previous_period_map)} позиций из прошлого отчета.")
 
 # ==========================================
-# 9. ЗАГРУЗКА КАТАЛОГА ИЗ 1С И СОПОСТАВЛЕНИЕ
+# 9. ЗАГРУЗКА КАТАЛОГА ИЗ 1С И ПОСТРОЕНИЕ ИЕРАРХИИ
 # ==========================================
+# Иерархия отчета: Категория -> базовый артикул (без размера) -> артикул с
+# размером. Размеры одного товара НЕ схлопываются в одну строку — они вложены
+# под свой базовый артикул как сворачиваемые строки (см. clean_offer_id), точно
+# так же, как grouped_scripts группирует Brand -> Group -> Subgroup -> артикул.
 print("[9/10] Запрос каталога из 1C...")
 request_result_1C = post_1C(LOGIN, PASSWORD)
 items_info_from_1C = request_result_1C[0]['Stocks']
@@ -371,15 +391,19 @@ print(f"[9/10] Получено {len(items_info_from_1C)} позиций из 1C
 
 stocks_1C_map = {}
 for stock_item in items_info_from_1C:
-    articul = stock_item.get('Articul')
-    if articul:
+    raw_articul = stock_item.get('Articul')
+    if raw_articul:
+        # 1C хранит остатки/себестоимость на уровне базового товара, без размера —
+        # чистим артикул так же, как артикулы Ozon, чтобы они сошлись.
+        articul = clean_offer_id(str(raw_articul))
         stocks_1C_map[articul] = stock_item
 
-rows = []
+leaf_items = []
 skipped_count = 0
 empty_count = 0
 for offer_id in offer_ids:
-    stock_1C = stocks_1C_map.get(offer_id)
+    base_id = clean_offer_id(offer_id)
+    stock_1C = stocks_1C_map.get(base_id)
     if not stock_1C:
         skipped_count += 1
         continue
@@ -391,24 +415,11 @@ for offer_id in offer_ids:
         continue
 
     storage_info = storage_map.get(offer_id, {})
-
     cost_price_raw = stock_1C.get('CenaSeb', '')
     cost_price = float(cost_price_raw.replace(',', '.')) if cost_price_raw else 0
-
     rrc_raw = stock_1C.get('CenaRRC', '')
     rrc = float(rrc_raw.replace(',', '.')) if rrc_raw else 0
-
-    previous_period_info = previous_period_map.get(offer_id, {})
-    old_price = previous_period_info.get("price", 0)
-    if pd.isna(old_price):
-        old_price = 0
-    days_left_start = previous_period_info.get("days_left", 0)
-    if isinstance(days_left_start, float) and pd.isna(days_left_start):
-        days_left_start = 0
-
     new_price = price_map.get(offer_id, 0)
-    price_diff = new_price - old_price
-    price_pct = ((new_price - old_price) / old_price * 100) if old_price else 0
 
     if fbo_stock == 0:
         days_left_end = "нулевой остаток FBO"
@@ -417,40 +428,163 @@ for offer_id in offer_ids:
     else:
         days_left_end = fbo_stock / (fbo_orders / 28)
 
-    sold_cost_value = cost_price * fbo_orders
-    stock_cost_value = cost_price * fbo_stock
-
-    rows.append({
-        "Артикул": offer_id,
-        "Название": ozon_names_map.get(offer_id, ''),
-        "Категория": stock_1C.get('Subgroup', ''),
-        "Остаток FBO": fbo_stock,
-        "Количество заказов FBO": fbo_orders,
-        "Платное хранение, шт": storage_info.get("Платное хранение, шт", 0),
-        "Дней до платного хранения": storage_info.get("Дней до платного хранения", 0),
-        "Прогноз размещения до конца месяца": storage_info.get("Прогноз размещения до конца месяца", 0),
-        price_start_col: old_price,
-        price_end_col: new_price,
-        "Изменение цены": price_diff,
-        "Изменение цены в %": price_pct,
-        days_left_start_col: days_left_start,
-        days_left_end_col: days_left_end,
-        "Себестоимость": cost_price,
-        "Себестоимость проданных": sold_cost_value,
-        "Остаток по себестоимости": stock_cost_value,
-        "РРЦ": rrc,
+    leaf_items.append({
+        "offer_id": offer_id,
+        "base_id": base_id,
+        "category": stock_1C.get('Subgroup', ''),
+        "name": ozon_names_map.get(offer_id, ''),
+        "fbo_stock": fbo_stock,
+        "fbo_orders": fbo_orders,
+        "paid_storage_qty": storage_info.get("Платное хранение, шт", 0),
+        "days_to_paid_storage": storage_info.get("Дней до платного хранения", 0),
+        "placement_forecast": storage_info.get("Прогноз размещения до конца месяца", 0),
+        "new_price": new_price,
+        "days_left_end": days_left_end,
+        "cost_price": cost_price,
+        "rrc": rrc,
+        "sold_cost_value": cost_price * fbo_orders,
+        "stock_cost_value": cost_price * fbo_stock,
     })
 
-rows.sort(key=lambda r: r["Артикул"])
-print(f"[9/10] Сопоставлено с 1C: {len(rows)} из {len(offer_ids)} артикулов "
+print(f"[9/10] Артикулов после фильтрации: {len(leaf_items)} из {len(offer_ids)} "
       f"(исключено как отсутствующие в 1C: {skipped_count}, "
       f"исключено с нулевым остатком и заказами: {empty_count}).")
+
+# Категория -> базовый артикул -> [артикулы с размерами]
+categories_tree = {}
+for item in leaf_items:
+    categories_tree.setdefault(item["category"], {}).setdefault(item["base_id"], []).append(item)
+
+
+def days_left_from_totals(stock, orders):
+    if stock == 0:
+        return "нулевой остаток FBO"
+    if orders == 0:
+        return "нет продаж"
+    return stock / (orders / 28)
+
+
+def min_days_to_paid_storage(items_list):
+    values = [it["days_to_paid_storage"] for it in items_list if it["days_to_paid_storage"] not in (0, None)]
+    return min(values) if values else 0
+
+
+columns_data = []
+row_levels = []  # 1 = Категория, 2 = Базовый артикул, 3 = Артикул (размер, лист)
+
+for category in sorted(categories_tree.keys()):
+    base_articles_tree = categories_tree[category]
+    category_items = [it for members in base_articles_tree.values() for it in members]
+
+    cat_fbo_stock = sum(it["fbo_stock"] for it in category_items)
+    cat_fbo_orders = sum(it["fbo_orders"] for it in category_items)
+
+    category_row = {
+        "Артикул": None,
+        "Название": None,
+        "Категория": category,
+        "Остаток FBO": cat_fbo_stock,
+        "Количество заказов FBO": cat_fbo_orders,
+        "Платное хранение, шт": sum(it["paid_storage_qty"] for it in category_items),
+        "Дней до платного хранения": min_days_to_paid_storage(category_items),
+        "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in category_items),
+        price_start_col: 0,
+        price_end_col: 0,
+        "Изменение цены": 0,
+        "Изменение цены в %": 0,
+        days_left_start_col: 0,
+        days_left_end_col: days_left_from_totals(cat_fbo_stock, cat_fbo_orders),
+        "Себестоимость": 0,
+        "Себестоимость проданных": sum(it["sold_cost_value"] for it in category_items),
+        "Остаток по себестоимости": sum(it["stock_cost_value"] for it in category_items),
+        "РРЦ": 0,
+    }
+    columns_data.append(category_row)
+    row_levels.append(1)
+
+    for base_id in sorted(base_articles_tree.keys()):
+        base_items = sorted(base_articles_tree[base_id], key=lambda it: it["offer_id"])
+
+        base_fbo_stock = sum(it["fbo_stock"] for it in base_items)
+        base_fbo_orders = sum(it["fbo_orders"] for it in base_items)
+
+        # Цена — обычно одинаковая у всех размеров одного товара, но на случай
+        # расхождений берем среднюю по тем размерам, для которых она известна.
+        member_prices = [it["new_price"] for it in base_items if it["new_price"]]
+        base_new_price = (sum(member_prices) / len(member_prices)) if member_prices else 0
+
+        previous_period_info = previous_period_map.get(base_id, {})
+        base_old_price = previous_period_info.get("price", 0)
+        if pd.isna(base_old_price):
+            base_old_price = 0
+        base_days_left_start = previous_period_info.get("days_left", 0)
+        if isinstance(base_days_left_start, float) and pd.isna(base_days_left_start):
+            base_days_left_start = 0
+
+        base_price_diff = base_new_price - base_old_price
+        base_price_pct = ((base_new_price - base_old_price) / base_old_price * 100) if base_old_price else 0
+
+        # Себестоимость/РРЦ в 1C привязаны к базовому товару — у всех его размеров
+        # одно и то же значение, берем от любого (все указывают на один товар в 1C).
+        base_cost_price = base_items[0]["cost_price"]
+        base_rrc = base_items[0]["rrc"]
+
+        base_row = {
+            "Артикул": base_id,
+            "Название": None,
+            "Категория": None,
+            "Остаток FBO": base_fbo_stock,
+            "Количество заказов FBO": base_fbo_orders,
+            "Платное хранение, шт": sum(it["paid_storage_qty"] for it in base_items),
+            "Дней до платного хранения": min_days_to_paid_storage(base_items),
+            "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in base_items),
+            price_start_col: base_old_price,
+            price_end_col: base_new_price,
+            "Изменение цены": base_price_diff,
+            "Изменение цены в %": base_price_pct,
+            days_left_start_col: base_days_left_start,
+            days_left_end_col: days_left_from_totals(base_fbo_stock, base_fbo_orders),
+            "Себестоимость": base_cost_price,
+            "Себестоимость проданных": sum(it["sold_cost_value"] for it in base_items),
+            "Остаток по себестоимости": sum(it["stock_cost_value"] for it in base_items),
+            "РРЦ": base_rrc,
+        }
+        columns_data.append(base_row)
+        row_levels.append(2)
+
+        for it in base_items:
+            leaf_row = {
+                "Артикул": it["offer_id"],
+                "Название": it["name"],
+                "Категория": None,
+                "Остаток FBO": it["fbo_stock"],
+                "Количество заказов FBO": it["fbo_orders"],
+                "Платное хранение, шт": it["paid_storage_qty"],
+                "Дней до платного хранения": it["days_to_paid_storage"],
+                "Прогноз размещения до конца месяца": it["placement_forecast"],
+                price_start_col: 0,
+                price_end_col: it["new_price"],
+                "Изменение цены": 0,
+                "Изменение цены в %": 0,
+                days_left_start_col: 0,
+                days_left_end_col: it["days_left_end"],
+                "Себестоимость": it["cost_price"],
+                "Себестоимость проданных": it["sold_cost_value"],
+                "Остаток по себестоимости": it["stock_cost_value"],
+                "РРЦ": it["rrc"],
+            }
+            columns_data.append(leaf_row)
+            row_levels.append(3)
+
+print(f"[9/10] Иерархия построена: {len(categories_tree)} категорий, "
+      f"{sum(len(v) for v in categories_tree.values())} базовых артикулов, "
+      f"{len(leaf_items)} артикулов с размером.")
 
 # ==========================================
 # 10. ГЕНЕРАЦИЯ EXCEL-ОТЧЕТА
 # ==========================================
 print("[10/10] Формирование Excel-отчета...")
-df = pd.DataFrame(rows, columns=[
+df = pd.DataFrame(columns_data, columns=[
     "Артикул", "Название", "Категория", "Остаток FBO", "Количество заказов FBO",
     "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
     price_start_col, price_end_col, "Изменение цены", "Изменение цены в %",
@@ -468,9 +602,10 @@ try:
     print(f"[10/10] Запись данных в файл: {output_filename}...")
     df.to_excel(output_filename, index=False)
 
-    print("[10/10] Оформление шапки и стилей Excel...")
+    print("[10/10] Оформление шапки, иерархии и стилей Excel...")
     import openpyxl
-    from openpyxl.styles import Font, Alignment, Border, Side
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.worksheet.properties import Outline
 
     wb = openpyxl.load_workbook(output_filename)
     ws = wb.active
@@ -491,16 +626,35 @@ try:
     }
     numeric_col_idxs = {col_idx for col_idx, cell in enumerate(ws[1], start=1) if cell.value in numeric_columns}
 
+    # Заливки подытогов по уровням группировки (Категория/Базовый артикул) —
+    # как в grouped_scripts, визуально отличаем от строк-артикулов с размером.
+    subtotal_fills = {
+        1: PatternFill(start_color="E7E6E6", end_color="E7E6E6", fill_type="solid"),
+        2: PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"),
+    }
+
     for cell in ws[1]:
         cell.font = font_bold
         cell.alignment = align_left
         cell.border = grid_border
 
     for row_idx in range(2, ws.max_row + 1):
+        row_level = row_levels[row_idx - 2]
+        is_subtotal = row_level < 3
+        subtotal_fill = subtotal_fills.get(row_level)
+
         for cell in ws[row_idx]:
-            cell.font = font_regular
+            cell.font = font_bold if is_subtotal else font_regular
+            if is_subtotal:
+                cell.fill = subtotal_fill
             cell.alignment = align_right if cell.column in numeric_col_idxs else align_left
             cell.border = grid_border
+
+        # Группировка строк Excel (сворачиваемые +/- уровни), как в grouped_scripts
+        ws.row_dimensions[row_idx].outlineLevel = row_level
+        ws.row_dimensions[row_idx].collapsed = (row_level == 3)
+
+    ws.sheet_properties.outlinePr = Outline(summaryBelow=True, summaryRight=True)
 
     for col in ws.columns:
         max_len = 0
@@ -516,7 +670,8 @@ try:
 except PermissionError:
     print(f"\n[!!!] Ошибка: Не удалось сохранить отчет. Закройте файл {output_filename} в Excel и запустите скрипт заново.")
 
-print(f"Всего внесено строк: {len(df)}")
+print(f"Всего строк (с учетом подытогов категорий и базовых артикулов): {len(df)}, "
+      f"из них артикулов с размером: {len(leaf_items)}")
 print("=" * 60)
 print("[ФИНИШ] Работа скрипта завершена.")
 print("=" * 60)
