@@ -319,6 +319,24 @@ def download(folder, filename):
     return send_from_directory(os.path.join(BASE_DIR, folder), filename, as_attachment=True)
 
 
+@app.post("/delete/<folder>/<path:filename>")
+def delete_report(folder, filename):
+    if folder not in ("reports_grouped", "reports_flat", "reports_turnover"):
+        return {"error": "неизвестная папка"}, 404
+
+    directory = os.path.realpath(os.path.join(BASE_DIR, folder))
+    target_path = os.path.realpath(os.path.join(directory, filename))
+    # Явная защита от выхода за пределы папки отчетов через "../" в имени файла
+    if os.path.commonpath([directory, target_path]) != directory:
+        return {"error": "недопустимый путь"}, 400
+
+    if not os.path.isfile(target_path):
+        return {"error": "файл не найден"}, 404
+
+    os.remove(target_path)
+    return {"ok": True}
+
+
 def list_log_files():
     files = []
     for name in os.listdir(LOGS_DIR):
@@ -479,6 +497,7 @@ PAGE_TEMPLATE = """
   .state.done .dot { background: var(--good); }
   .state.error { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); cursor: help; }
   .state.error .dot { background: var(--bad); }
+  .delete-link { color: var(--bad); }
   @keyframes state-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
   @media (prefers-reduced-motion: reduce) {
     .state.running .dot { animation: none; }
@@ -557,7 +576,7 @@ PAGE_TEMPLATE = """
 
   <h2>Готовые файлы</h2>
   <table>
-    <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th></tr>
+    <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th><th></th></tr>
     {% for f in files %}
     <tr>
       <td>{{ f.name }}</td>
@@ -565,6 +584,8 @@ PAGE_TEMPLATE = """
       <td>{{ f.modified }}</td>
       <td>{{ f.size_kb }} КБ</td>
       <td><a href="/download/{{ f.folder }}/{{ f.name }}">Скачать</a></td>
+      <td><a href="#" class="delete-link" data-folder="{{ f.folder }}" data-name="{{ f.name }}"
+             onclick="deleteReport(this); return false;">Удалить</a></td>
     </tr>
     {% endfor %}
   </table>
@@ -693,6 +714,28 @@ function runTurnover() {
 document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
   input.addEventListener('change', updateTurnoverButton);
 });
+
+function deleteReport(link) {
+  const folder = link.dataset.folder;
+  const name = link.dataset.name;
+  if (!confirm(`Удалить файл «${name}»? Это необратимо.`)) return;
+
+  link.textContent = 'Удаление…';
+  fetch('/delete/' + encodeURIComponent(folder) + '/' + encodeURIComponent(name), { method: 'POST' })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        alert('Не удалось удалить: ' + d.error);
+        link.textContent = 'Удалить';
+        return;
+      }
+      link.closest('tr').remove();
+    })
+    .catch(() => {
+      alert('Не удалось удалить файл — ошибка сети.');
+      link.textContent = 'Удалить';
+    });
+}
 
 // Если на странице уже что-то в статусе "выполняется" (например, после
 // перезагрузки браузера) — сразу подхватываем опрос и блокируем кнопку.
