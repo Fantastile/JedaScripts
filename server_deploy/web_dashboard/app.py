@@ -66,6 +66,7 @@ SCRIPTS = {
     "flat_months_articles":    ("flat_scripts/months_report.py",           "reports_flat"),
     "flat_months_groups":      ("flat_scripts/months_groups_report.py",    "reports_flat"),
     "turnover":                ("turnover_scripts/turnover_report.py",     "reports_turnover"),
+    "turnover_summary":        ("turnover_scripts/turnover_summary.py",    "reports_turnover"),
 }
 
 # Подписи для кнопок на странице
@@ -79,6 +80,7 @@ LABELS = {
     "flat_months_articles":    "Месяцы · Артикулы",
     "flat_months_groups":      "Месяцы · Группы",
     "turnover":                "Оборачиваемость",
+    "turnover_summary":        "Сводный отчёт (неделя к неделе)",
 }
 
 # Отчет об оборачиваемости берет часть колонок из отчетов Ozon, которые нельзя
@@ -249,7 +251,7 @@ def copy_new_files_to_archive_folder(directory, before_snapshot):
     return archived_names
 
 
-def run_script_in_background(key, periods, is_test=False):
+def run_script_in_background(key, periods, is_test=False, archive=True):
     """Запускает report-скрипт отдельным процессом и обновляет run_status.
 
     periods передаётся скрипту первым аргументом командной строки —
@@ -261,10 +263,12 @@ def run_script_in_background(key, periods, is_test=False):
     Снимаем список файлов в папке результата перед запуском в любом случае
     (нужно для обоих режимов ниже), после успешного завершения:
       - is_test=True: переносим всё новое/изменившееся в "<folder>_test";
-      - is_test=False (рабочий запуск): дополнительно КОПИРУЕМ то же самое
-        в "<folder>_archive" с датой в имени — папка "быстрого доступа"
-        (reports_grouped и т.п.) при этом не трогается, там как обычно
-        остаётся последний прогон.
+      - is_test=False и archive=True (рабочий запуск): дополнительно КОПИРУЕМ
+        то же самое в "<folder>_archive" с датой в имени — папка "быстрого
+        доступа" (reports_grouped и т.п.) при этом не трогается, там как
+        обычно остаётся последний прогон;
+      - archive=False: ни то ни другое — для turnover_summary, который сам
+        читает архив и не должен добавлять туда копии самого себя.
     Сами report-скрипты не знают ни про тестовый режим, ни про архив —
     ничего в них для этого менять не нужно."""
     script_rel_path, output_folder_name = SCRIPTS[key]
@@ -291,7 +295,7 @@ def run_script_in_background(key, periods, is_test=False):
             if is_test:
                 moved = move_new_files_to_test_folder(output_dir, before_snapshot)
                 extra_note = f"Тестовый запуск — перенесено в {output_folder_name}{TEST_FOLDER_SUFFIX}/: {', '.join(moved) or 'нет новых файлов'}"
-            else:
+            elif archive:
                 archived = copy_new_files_to_archive_folder(output_dir, before_snapshot)
                 extra_note = f"Скопировано в архив {output_folder_name}{ARCHIVE_FOLDER_SUFFIX}/: {', '.join(archived) or 'нет новых файлов'}"
         log_file = write_log_file(key, periods, started_at, result.returncode, result.stdout, result.stderr, extra_note=extra_note)
@@ -390,6 +394,23 @@ def run_turnover():
 
     is_test = request.form.get("is_test") == "true"
     thread = threading.Thread(target=run_script_in_background, args=("turnover", None, is_test), daemon=True)
+    thread.start()
+    return {"ok": True}
+
+
+@app.post("/run/turnover_summary")
+def run_turnover_summary():
+    # Не ходит в Ozon/1C, не грузит файлы, не спрашивает тест/рабочий — просто
+    # перечитывает архив оборачиваемости и перезаписывает сводку с нуля. Тот же
+    # клик одновременно "создаёт" (если сводки ещё не было) и "обновляет" её.
+    with run_lock:
+        if run_status["turnover_summary"]["state"] == "running":
+            return {"error": "уже выполняется"}, 409
+        run_status["turnover_summary"] = {"state": "running", "message": "", "started_at": time.time(), "log_file": None, "finished_date": None}
+
+    thread = threading.Thread(
+        target=run_script_in_background, args=("turnover_summary", None, False, False), daemon=True,
+    )
     thread.start()
     return {"ok": True}
 
@@ -736,6 +757,12 @@ PAGE_TEMPLATE = """
           <span class="dot"></span><span class="label">{{ STATE_LABELS[status['turnover'].state] }}</span>
         </span>
       </div>
+      <div class="row" style="margin-top: 4px; border-top: 1px solid var(--line); padding-top: 10px;">
+        <button id="btn-turnover_summary" onclick="runSimple('turnover_summary')">Сводный отчёт (неделя к неделе)</button>
+        <span class="state {{ status['turnover_summary'].state }}" id="state-turnover_summary">
+          <span class="dot"></span><span class="label">{{ STATE_LABELS[status['turnover_summary'].state] }}</span>
+        </span>
+      </div>
     </div>
   </div>
 
@@ -822,6 +849,29 @@ async function runScript(key) {
     .catch(() => {
       // Без этого кнопка застревала disabled навсегда, если сеть/сервер
       // отвалились прямо на этом запросе.
+      btn.disabled = false;
+      setState(key, 'error', 'ошибка сети', 'Не удалось связаться с сервером — попробуйте ещё раз');
+    });
+}
+
+function runSimple(key) {
+  // Для кнопок без файлов/периодов/выбора тест-или-рабочий — просто POST
+  // без тела и опрос статуса (сейчас только "Сводный отчёт").
+  const btn = document.getElementById('btn-' + key);
+  btn.disabled = true;
+  setState(key, 'running', 'запускается…');
+
+  fetch('/run/' + key, { method: 'POST' })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        btn.disabled = false;
+        setState(key, 'error', 'ошибка', d.error);
+        return;
+      }
+      poll(key);
+    })
+    .catch(() => {
       btn.disabled = false;
       setState(key, 'error', 'ошибка сети', 'Не удалось связаться с сервером — попробуйте ещё раз');
     });
