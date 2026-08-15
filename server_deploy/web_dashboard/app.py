@@ -22,6 +22,7 @@ reports_grouped/reports_flat независимо от текущей рабоч
 
 import gzip
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -99,8 +100,16 @@ os.makedirs(TURNOVER_INPUT_DIR, exist_ok=True)
 # "Тестовый запуск" (см. run_script_in_background) кладёт результат в
 # "<папка>_test" рядом с обычной — те же 3 папки результатов, с суффиксом.
 TEST_FOLDER_SUFFIX = "_test"
+# Рабочий (не тестовый) запуск, наоборот, копирует результат ещё и в "<папка>_archive" —
+# папка "быстрого доступа" (reports_grouped и т.п.) остаётся как есть (последний
+# прогон), а в архиве копится вся история, файл за файлом, с датой в имени.
+ARCHIVE_FOLDER_SUFFIX = "_archive"
 REPORT_OUTPUT_FOLDERS = tuple(sorted(set(pair[1] for pair in SCRIPTS.values())))
-ALLOWED_REPORT_FOLDERS = REPORT_OUTPUT_FOLDERS + tuple(f + TEST_FOLDER_SUFFIX for f in REPORT_OUTPUT_FOLDERS)
+ALLOWED_REPORT_FOLDERS = (
+    REPORT_OUTPUT_FOLDERS
+    + tuple(f + TEST_FOLDER_SUFFIX for f in REPORT_OUTPUT_FOLDERS)
+    + tuple(f + ARCHIVE_FOLDER_SUFFIX for f in REPORT_OUTPUT_FOLDERS)
+)
 
 # Подписи состояний для пилюли статуса на странице
 STATE_LABELS = {
@@ -194,15 +203,20 @@ def snapshot_folder(directory):
     }
 
 
-def move_new_files_to_test_folder(directory, before_snapshot):
-    """Переносит файлы, появившиеся или изменившиеся в directory за время
-    запуска (сравнение с before_snapshot), в соседнюю папку "<folder>_test".
-    Возвращает список перенесённых имён файлов."""
+def find_changed_files(directory, before_snapshot):
+    """Имена файлов, появившихся или изменившихся в directory за время запуска
+    (сравнение снимков mtime до/после)."""
     after_snapshot = snapshot_folder(directory)
-    changed = [
+    return [
         name for name, mtime in after_snapshot.items()
         if name not in before_snapshot or mtime != before_snapshot[name]
     ]
+
+
+def move_new_files_to_test_folder(directory, before_snapshot):
+    """Переносит файлы, появившиеся или изменившиеся в directory за время
+    запуска, в соседнюю папку "<folder>_test". Возвращает список имён."""
+    changed = find_changed_files(directory, before_snapshot)
     if not changed:
         return []
 
@@ -211,6 +225,28 @@ def move_new_files_to_test_folder(directory, before_snapshot):
     for name in changed:
         os.replace(os.path.join(directory, name), os.path.join(test_dir, name))
     return changed
+
+
+def copy_new_files_to_archive_folder(directory, before_snapshot):
+    """Копирует файлы, появившиеся или изменившиеся в directory за время
+    запуска, в соседнюю папку "<folder>_archive" — файл остаётся и в исходной
+    "быстрого доступа" папке (в отличие от тестового режима, тут не move,
+    а copy). Имя в архиве получает префикс с датой запуска, потому что у
+    grouped/flat-скриптов имя файла статическое и без даты каждую неделю
+    затирало бы предыдущую версию в архиве. Возвращает список имён в архиве."""
+    changed = find_changed_files(directory, before_snapshot)
+    if not changed:
+        return []
+
+    archive_dir = directory.rstrip("/") + ARCHIVE_FOLDER_SUFFIX
+    os.makedirs(archive_dir, exist_ok=True)
+    date_prefix = today_msk()  # YYYY-MM-DD
+    archived_names = []
+    for name in changed:
+        archived_name = f"{date_prefix}_{name}"
+        shutil.copy2(os.path.join(directory, name), os.path.join(archive_dir, archived_name))
+        archived_names.append(archived_name)
+    return archived_names
 
 
 def run_script_in_background(key, periods, is_test=False):
@@ -222,10 +258,15 @@ def run_script_in_background(key, periods, is_test=False):
     Для turnover_report.py (нет понятия "периодов" — окно всегда последние
     7 дней) periods передаётся как None, и аргумент командной строки не добавляется.
 
-    is_test=True: перед запуском снимаем список файлов в папке результата,
-    после успешного завершения переносим всё новое/изменившееся в соседнюю
-    папку "<folder>_test" — сами report-скрипты не знают о тестовом режиме
-    и ничего для этого менять в них не нужно."""
+    Снимаем список файлов в папке результата перед запуском в любом случае
+    (нужно для обоих режимов ниже), после успешного завершения:
+      - is_test=True: переносим всё новое/изменившееся в "<folder>_test";
+      - is_test=False (рабочий запуск): дополнительно КОПИРУЕМ то же самое
+        в "<folder>_archive" с датой в имени — папка "быстрого доступа"
+        (reports_grouped и т.п.) при этом не трогается, там как обычно
+        остаётся последний прогон.
+    Сами report-скрипты не знают ни про тестовый режим, ни про архив —
+    ничего в них для этого менять не нужно."""
     script_rel_path, output_folder_name = SCRIPTS[key]
     script_abs_path = os.path.join(BASE_DIR, script_rel_path)
     output_dir = os.path.join(BASE_DIR, output_folder_name)
@@ -235,7 +276,7 @@ def run_script_in_background(key, periods, is_test=False):
     if periods is not None:
         cmd.append(str(periods))
 
-    before_snapshot = snapshot_folder(output_dir) if is_test else None
+    before_snapshot = snapshot_folder(output_dir)
 
     try:
         result = subprocess.run(
@@ -246,9 +287,13 @@ def run_script_in_background(key, periods, is_test=False):
             timeout=900,  # 15 минут с запасом на постраничные запросы к Ozon API
         )
         extra_note = ""
-        if is_test and result.returncode == 0:
-            moved = move_new_files_to_test_folder(output_dir, before_snapshot)
-            extra_note = f"Тестовый запуск — перенесено в {output_folder_name}{TEST_FOLDER_SUFFIX}/: {', '.join(moved) or 'нет новых файлов'}"
+        if result.returncode == 0:
+            if is_test:
+                moved = move_new_files_to_test_folder(output_dir, before_snapshot)
+                extra_note = f"Тестовый запуск — перенесено в {output_folder_name}{TEST_FOLDER_SUFFIX}/: {', '.join(moved) or 'нет новых файлов'}"
+            else:
+                archived = copy_new_files_to_archive_folder(output_dir, before_snapshot)
+                extra_note = f"Скопировано в архив {output_folder_name}{ARCHIVE_FOLDER_SUFFIX}/: {', '.join(archived) or 'нет новых файлов'}"
         log_file = write_log_file(key, periods, started_at, result.returncode, result.stdout, result.stderr, extra_note=extra_note)
         if result.returncode == 0:
             run_status[key] = {"state": "done", "message": "", "started_at": None, "log_file": log_file, "finished_date": today_msk()}
@@ -460,6 +505,25 @@ def list_report_groups():
     return groups
 
 
+def list_archive_groups():
+    """То же самое, что list_report_groups(), но только по архивным папкам
+    ("<folder>_archive") — полная история рабочих запусков, отдельно от
+    "быстрого доступа" на главной странице."""
+    groups = []
+    for base_folder in REPORT_OUTPUT_FOLDERS:
+        files = list_files_in_folder(base_folder + ARCHIVE_FOLDER_SUFFIX)
+        if not files:
+            continue
+        files.sort(key=lambda f: f["modified"], reverse=True)
+        groups.append({"label": REPORT_GROUP_LABELS.get(base_folder, base_folder), "files": files})
+    return groups
+
+
+@app.get("/archive")
+def archive_page():
+    return render_template_string(ARCHIVE_TEMPLATE, archive_groups=list_archive_groups())
+
+
 @app.get("/")
 def index():
     # "Готово"/"ошибка" видны весь день (по МСК), на следующий день при первом
@@ -607,7 +671,7 @@ PAGE_TEMPLATE = """
 </head>
 <body>
   <h1>Jeda Отчеты</h1>
-  <p><a href="/logs">Логи запусков →</a></p>
+  <p><a href="/logs">Логи запусков →</a> · <a href="/archive">Архив отчётов →</a></p>
 
   <h2>С группировкой (Brand → Group → Subgroup)</h2>
   <div class="grid">
@@ -954,6 +1018,65 @@ LOGS_TEMPLATE = """
     {% endfor %}
   </table>
   {% if not logs %}<p>Пока ни один отчёт не запускался.</p>{% endif %}
+</body>
+</html>
+"""
+
+
+ARCHIVE_TEMPLATE = """
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Архив — Jeda Отчеты</title>
+<style>
+  :root {
+    --paper: #eaede7; --paper-raised: #f4f6f1; --ink: #1f2a24; --ink-soft: #4c5850; --line: #c7cdbf; --accent: #b85c2b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #12160f; --paper-raised: #1a201a; --ink: #dfe6d8; --ink-soft: #98a393; --line: #313a2f; --accent: #e08a4d; }
+  }
+  body {
+    font-family: ui-sans-serif, "Segoe UI", system-ui, sans-serif;
+    max-width: 900px; margin: 40px auto; padding: 0 20px;
+    background: var(--paper); color: var(--ink);
+  }
+  h1 { font-family: ui-serif, Georgia, serif; font-weight: 600; }
+  h3 {
+    font-size: 13px; font-weight: 600; color: var(--ink-soft);
+    text-transform: uppercase; letter-spacing: 0.05em;
+    margin: 20px 0 4px;
+  }
+  a { color: var(--accent); }
+  table {
+    width: 100%; border-collapse: collapse; margin-top: 8px;
+    background: var(--paper-raised); border: 1px solid var(--line); border-radius: 4px; overflow: hidden;
+  }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-soft); }
+  td:first-child { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <p><a href="/">← Назад к отчётам</a></p>
+  <h1>Архив отчётов</h1>
+  <p>Каждый рабочий (не тестовый) запуск дополнительно копируется сюда с датой в имени —
+     папка "быстрого доступа" на главной странице при этом хранит только последний прогон.</p>
+  {% for group in archive_groups %}
+  <h3>{{ group.label }}</h3>
+  <table>
+    <tr><th>Файл</th><th>Обновлён</th><th>Размер</th><th></th></tr>
+    {% for f in group.files %}
+    <tr>
+      <td>{{ f.name }}</td>
+      <td>{{ f.modified }}</td>
+      <td>{{ f.size_kb }} КБ</td>
+      <td><a href="/download/{{ f.folder }}/{{ f.name }}">Скачать</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endfor %}
+  {% if not archive_groups %}<p>Архив пока пуст — появится после первого рабочего запуска.</p>{% endif %}
 </body>
 </html>
 """
