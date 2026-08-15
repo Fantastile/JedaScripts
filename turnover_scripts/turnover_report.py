@@ -190,14 +190,17 @@ while True:
 print(f"[4/10] Текущий остаток FBO получен для {len(stock_fbo_map)} артикулов.")
 
 # ==========================================
-# 5. ЗАКАЗАНО ЗА ПОСЛЕДНИЕ 7 ДНЕЙ (FBO)
+# 5. ЗАКАЗАНО ЗА ПОСЛЕДНИЕ 28 ДНЕЙ (FBO)
 # ==========================================
-print("[5/10] Расчет границ последних 7 полных дней (МСК)...")
+# 28 дней, а не 7 — важно для формулы "На какое кол-во дней хватит товара"
+# (Остаток / (Заказы / 28)): она делит именно на 28, так что окно заказов
+# должно быть 28-дневным, иначе результат искажается в разы.
+print("[5/10] Расчет границ последних 28 полных дней (МСК)...")
 tz_moscow = timezone(timedelta(hours=3))
 
 # ВРЕМЕННО НА ПЕРИОД РАЗРАБОТКИ: фиксированный период 22.07-30.07, чтобы совпадать
 # с датой примера отчета о платном хранении (см. раздел 6). Убрать после отладки
-# и вернуть расчет последних 7 полных дней от текущей даты.
+# и вернуть расчет последних 28 полных дней от текущей даты.
 DEV_FIXED_PERIOD = False
 if DEV_FIXED_PERIOD:
     period_start_msk = datetime(2026, 7, 22, tzinfo=tz_moscow)
@@ -206,7 +209,7 @@ else:
     now_msk = datetime.now(tz_moscow)
     today_start = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
     period_end_msk = today_start - timedelta(days=1)
-    period_start_msk = period_end_msk - timedelta(days=6)
+    period_start_msk = period_end_msk - timedelta(days=27)
 
 period_since = period_start_msk.strftime('%Y-%m-%dT00:00:00+03:00')
 period_to = period_end_msk.strftime('%Y-%m-%dT23:59:59+03:00')
@@ -238,10 +241,10 @@ def collect_period_orders(path: str, label: str):
             break
 
 
-print("[5/10] Запрос отправлений FBO за последние 7 дней...")
+print("[5/10] Запрос отправлений FBO за последние 28 дней...")
 collect_period_orders(URL_INFO_FBO, "FBO")
 
-print(f"[5/10] Заказы за последние 7 дней (FBO) посчитаны для {len(orders_last_period_map)} артикулов.")
+print(f"[5/10] Заказы за последние 28 дней (FBO) посчитаны для {len(orders_last_period_map)} артикулов.")
 
 # ==========================================
 # 6. СТОИМОСТЬ РАЗМЕЩЕНИЯ (РУЧНАЯ ВЫГРУЗКА ИЗ OZON)
@@ -484,7 +487,7 @@ for category in sorted(categories_tree.keys()):
         "Название": None,
         "Категория": category,
         "Остаток FBO": cat_fbo_stock,
-        "Количество заказов FBO": cat_fbo_orders,
+        "Количество заказов FBO за 28 дней": cat_fbo_orders,
         "Платное хранение, шт": sum(it["paid_storage_qty"] for it in category_items),
         "Дней до платного хранения": min_days_to_paid_storage(category_items),
         "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in category_items),
@@ -534,7 +537,7 @@ for category in sorted(categories_tree.keys()):
             "Название": None,
             "Категория": None,
             "Остаток FBO": base_fbo_stock,
-            "Количество заказов FBO": base_fbo_orders,
+            "Количество заказов FBO за 28 дней": base_fbo_orders,
             "Платное хранение, шт": sum(it["paid_storage_qty"] for it in base_items),
             "Дней до платного хранения": min_days_to_paid_storage(base_items),
             "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in base_items),
@@ -558,7 +561,7 @@ for category in sorted(categories_tree.keys()):
                 "Название": it["name"],
                 "Категория": None,
                 "Остаток FBO": it["fbo_stock"],
-                "Количество заказов FBO": it["fbo_orders"],
+                "Количество заказов FBO за 28 дней": it["fbo_orders"],
                 "Платное хранение, шт": it["paid_storage_qty"],
                 "Дней до платного хранения": it["days_to_paid_storage"],
                 "Прогноз размещения до конца месяца": it["placement_forecast"],
@@ -585,7 +588,7 @@ print(f"[9/10] Иерархия построена: {len(categories_tree)} ка�
 # ==========================================
 print("[10/10] Формирование Excel-отчета...")
 df = pd.DataFrame(columns_data, columns=[
-    "Категория", "Артикул", "Название", "Остаток FBO", "Количество заказов FBO",
+    "Категория", "Артикул", "Название", "Остаток FBO", "Количество заказов FBO за 28 дней",
     "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
     price_start_col, price_end_col, "Изменение цены", "Изменение цены в %",
     days_left_start_col, days_left_end_col,
@@ -618,7 +621,7 @@ try:
     grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
     numeric_columns = {
-        "Остаток FBO", "Количество заказов FBO",
+        "Остаток FBO", "Количество заказов FBO за 28 дней",
         "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
         price_start_col, price_end_col, "Изменение цены", "Изменение цены в %",
         days_left_start_col, days_left_end_col,
