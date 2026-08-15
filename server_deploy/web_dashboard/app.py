@@ -418,25 +418,46 @@ def view_log(filename):
     return send_from_directory(LOGS_DIR, filename, mimetype="text/plain")
 
 
-def list_report_files():
+# Заголовки те же, что и у секций с кнопками запуска выше на странице —
+# один вид отчета -> одна строка/таблица в "Готовые файлы", а не общий список.
+REPORT_GROUP_LABELS = {
+    "reports_grouped": "С группировкой",
+    "reports_flat": "Без группировки",
+    "reports_turnover": "Оборачиваемость",
+}
+
+
+def list_files_in_folder(folder):
+    directory = os.path.join(BASE_DIR, folder)
+    if not os.path.isdir(directory):
+        return []
     files = []
-    for folder in ALLOWED_REPORT_FOLDERS:
-        directory = os.path.join(BASE_DIR, folder)
-        if not os.path.isdir(directory):
+    for name in os.listdir(directory):
+        full_path = os.path.join(directory, name)
+        if not os.path.isfile(full_path):
             continue
-        for name in os.listdir(directory):
-            full_path = os.path.join(directory, name)
-            if not os.path.isfile(full_path):
-                continue
-            files.append({
-                "name": name,
-                "folder": folder,
-                "is_test": folder.endswith(TEST_FOLDER_SUFFIX),
-                "size_kb": round(os.path.getsize(full_path) / 1024, 1),
-                "modified": datetime.fromtimestamp(os.path.getmtime(full_path)).strftime("%d.%m.%Y %H:%M"),
-            })
-    files.sort(key=lambda f: f["modified"], reverse=True)
+        files.append({
+            "name": name,
+            "folder": folder,
+            "is_test": folder.endswith(TEST_FOLDER_SUFFIX),
+            "size_kb": round(os.path.getsize(full_path) / 1024, 1),
+            "modified": datetime.fromtimestamp(os.path.getmtime(full_path)).strftime("%d.%m.%Y %H:%M"),
+        })
     return files
+
+
+def list_report_groups():
+    """Файлы отчетов, сгруппированные по виду (папке без суффикса _test) —
+    рабочие и тестовые файлы одного вида вместе в одной таблице, отсортированы
+    по дате изменения. Каждая группа выводится на странице отдельной таблицей."""
+    groups = []
+    for base_folder in REPORT_OUTPUT_FOLDERS:
+        files = list_files_in_folder(base_folder) + list_files_in_folder(base_folder + TEST_FOLDER_SUFFIX)
+        if not files:
+            continue
+        files.sort(key=lambda f: f["modified"], reverse=True)
+        groups.append({"label": REPORT_GROUP_LABELS.get(base_folder, base_folder), "files": files})
+    return groups
 
 
 @app.get("/")
@@ -455,7 +476,7 @@ def index():
         PAGE_TEMPLATE,
         scripts=SCRIPTS,
         labels=LABELS,
-        files=list_report_files(),
+        report_groups=list_report_groups(),
         status=display_status,
         STATE_LABELS=STATE_LABELS,
         turnover_uploads=TURNOVER_UPLOADS,
@@ -507,6 +528,11 @@ PAGE_TEMPLATE = """
   h2 {
     font-family: ui-serif, Georgia, serif; font-size: 18px; font-weight: 600;
     border-bottom: 1px solid var(--line); padding-bottom: 6px;
+  }
+  h3 {
+    font-size: 13px; font-weight: 600; color: var(--ink-soft);
+    text-transform: uppercase; letter-spacing: 0.05em;
+    margin: 20px 0 4px;
   }
   a { color: var(--accent); }
   .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
@@ -650,9 +676,11 @@ PAGE_TEMPLATE = """
   </div>
 
   <h2>Готовые файлы</h2>
+  {% for group in report_groups %}
+  <h3>{{ group.label }}</h3>
   <table>
     <tr><th>Файл</th><th>Папка</th><th>Обновлён</th><th>Размер</th><th></th><th></th></tr>
-    {% for f in files %}
+    {% for f in group.files %}
     <tr>
       <td>{{ f.name }} {% if f.is_test %}<span class="test-badge">тест</span>{% endif %}</td>
       <td>{{ f.folder }}</td>
@@ -664,6 +692,7 @@ PAGE_TEMPLATE = """
     </tr>
     {% endfor %}
   </table>
+  {% endfor %}
 
   <div id="test-modal-overlay" class="modal-overlay">
     <div class="modal-box">
