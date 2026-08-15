@@ -190,17 +190,20 @@ while True:
 print(f"[4/10] Текущий остаток FBO получен для {len(stock_fbo_map)} артикулов.")
 
 # ==========================================
-# 5. ЗАКАЗАНО ЗА ПОСЛЕДНИЕ 28 ДНЕЙ (FBO)
+# 5. ПЕРИОД ОТЧЕТА (7 ДНЕЙ) И ЗАКАЗЫ FBO ЗА 28 ДНЕЙ
 # ==========================================
-# 28 дней, а не 7 — важно для формулы "На какое кол-во дней хватит товара"
-# (Остаток / (Заказы / 28)): она делит именно на 28, так что окно заказов
+# Сам отчет по-прежнему привязан к последней неделе (period_start_msk/period_end_msk
+# — от них берутся даты в названиях колонок "Цена Озон"/"На какое кол-во дней
+# хватит" и имя файла). А вот заказы FBO собираем отдельным, более широким окном —
+# 28 дней, а не 7: это важно для формулы "На какое кол-во дней хватит товара"
+# (Остаток / (Заказы / 28)), которая делит именно на 28, так что окно заказов
 # должно быть 28-дневным, иначе результат искажается в разы.
-print("[5/10] Расчет границ последних 28 полных дней (МСК)...")
+print("[5/10] Расчет границ последней недели и последних 28 дней (МСК)...")
 tz_moscow = timezone(timedelta(hours=3))
 
 # ВРЕМЕННО НА ПЕРИОД РАЗРАБОТКИ: фиксированный период 22.07-30.07, чтобы совпадать
 # с датой примера отчета о платном хранении (см. раздел 6). Убрать после отладки
-# и вернуть расчет последних 28 полных дней от текущей даты.
+# и вернуть расчет последних 7 полных дней от текущей даты.
 DEV_FIXED_PERIOD = False
 if DEV_FIXED_PERIOD:
     period_start_msk = datetime(2026, 7, 22, tzinfo=tz_moscow)
@@ -209,17 +212,19 @@ else:
     now_msk = datetime.now(tz_moscow)
     today_start = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
     period_end_msk = today_start - timedelta(days=1)
-    period_start_msk = period_end_msk - timedelta(days=27)
+    period_start_msk = period_end_msk - timedelta(days=6)
 
-period_since = period_start_msk.strftime('%Y-%m-%dT00:00:00+03:00')
-period_to = period_end_msk.strftime('%Y-%m-%dT23:59:59+03:00')
-print(f"[5/10] Период заказов: {period_since} .. {period_to}")
+orders_period_start_msk = period_end_msk - timedelta(days=27)
+orders_since = orders_period_start_msk.strftime('%Y-%m-%dT00:00:00+03:00')
+orders_to = period_end_msk.strftime('%Y-%m-%dT23:59:59+03:00')
+print(f"[5/10] Период отчета (неделя): {period_start_msk.date()} .. {period_end_msk.date()}")
+print(f"[5/10] Окно заказов FBO (28 дней): {orders_since} .. {orders_to}")
 
 orders_last_period_map = {}
 
 
 def collect_period_orders(path: str, label: str):
-    orders_payload = {"filter": {"since": period_since, "to": period_to}, "limit": 100}
+    orders_payload = {"filter": {"since": orders_since, "to": orders_to}, "limit": 100}
     page = 0
     while True:
         page += 1
