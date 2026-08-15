@@ -529,20 +529,62 @@ def list_report_groups():
 def list_archive_groups():
     """То же самое, что list_report_groups(), но только по архивным папкам
     ("<folder>_archive") — полная история рабочих запусков, отдельно от
-    "быстрого доступа" на главной странице."""
+    "быстрого доступа" на главной странице.
+
+    В отличие от list_report_groups(), группа выводится всегда, даже без
+    единого файла — иначе форму ручной загрузки (см. archive_page) было бы
+    негде показать для вида отчета, который в архиве еще ни разу не появлялся."""
     groups = []
     for base_folder in REPORT_OUTPUT_FOLDERS:
         files = list_files_in_folder(base_folder + ARCHIVE_FOLDER_SUFFIX)
-        if not files:
-            continue
         files.sort(key=lambda f: f["modified"], reverse=True)
-        groups.append({"label": REPORT_GROUP_LABELS.get(base_folder, base_folder), "files": files})
+        groups.append({
+            "base_folder": base_folder,
+            "label": REPORT_GROUP_LABELS.get(base_folder, base_folder),
+            "files": files,
+        })
     return groups
 
 
 @app.get("/archive")
 def archive_page():
-    return render_template_string(ARCHIVE_TEMPLATE, archive_groups=list_archive_groups())
+    return render_template_string(
+        ARCHIVE_TEMPLATE, archive_groups=list_archive_groups(), today=today_msk(),
+    )
+
+
+@app.post("/archive/upload/<base_folder>")
+def upload_to_archive(base_folder):
+    # Ручное добавление в архив — например, чтобы задним числом занести старые
+    # отчеты, сделанные до появления автоархивации. base_folder — БЕЗ суффикса
+    # _archive (тот же "reports_turnover" и т.п., что и в REPORT_OUTPUT_FOLDERS),
+    # суффикс добавляется тут же, ниже.
+    if base_folder not in REPORT_OUTPUT_FOLDERS:
+        return {"error": "неизвестный вид отчёта"}, 404
+
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return {"error": "файл не выбран"}, 400
+
+    filename = os.path.basename(file.filename.replace("\\", "/"))
+    if not filename.lower().endswith(".xlsx"):
+        return {"error": "должен быть файл .xlsx"}, 400
+
+    date_str = request.form.get("date", "")
+    try:
+        parsed_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return {"error": "укажите корректную дату снимка"}, 400
+
+    # Дата в имени нужна turnover_summary.py (и просто для сортировки в остальных
+    # архивах) — не дублируем префикс, если в исходном имени уже есть эта же дата.
+    date_prefix = parsed_date.isoformat()
+    archived_name = filename if filename.startswith(date_prefix + "_") else f"{date_prefix}_{filename}"
+
+    archive_dir = os.path.join(BASE_DIR, base_folder + ARCHIVE_FOLDER_SUFFIX)
+    os.makedirs(archive_dir, exist_ok=True)
+    file.save(os.path.join(archive_dir, archived_name))
+    return {"ok": True, "name": archived_name}
 
 
 @app.get("/")
@@ -1107,13 +1149,27 @@ ARCHIVE_TEMPLATE = """
   td:first-child { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
   .delete-link { color: #b23a32; }
   @media (prefers-color-scheme: dark) { .delete-link { color: #e07a71; } }
+  .upload-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; flex-wrap: wrap; }
+  .upload-row input[type="date"] {
+    background: var(--paper-raised); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 3px; padding: 3px 6px; font-size: 13px;
+  }
+  .upload-row button {
+    cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 600;
+    border: 1px solid var(--accent); background: var(--accent); color: #fff7ef;
+    padding: 5px 12px; border-radius: 3px;
+  }
+  .upload-error { font-size: 12px; color: #b23a32; }
+  @media (prefers-color-scheme: dark) { .upload-error { color: #e07a71; } }
 </style>
 </head>
 <body>
   <p><a href="/">← Назад к отчётам</a></p>
   <h1>Архив отчётов</h1>
   <p>Каждый рабочий (не тестовый) запуск дополнительно копируется сюда с датой в имени —
-     папка "быстрого доступа" на главной странице при этом хранит только последний прогон.</p>
+     папка "быстрого доступа" на главной странице при этом хранит только последний прогон.
+     Файлы, сделанные до появления автоархивации, можно занести задним числом вручную —
+     см. форму под таблицей каждого вида отчета.</p>
   {% for group in archive_groups %}
   <h3>{{ group.label }}</h3>
   <table>
@@ -1128,9 +1184,50 @@ ARCHIVE_TEMPLATE = """
              onclick="deleteArchiveFile(this); return false;">Удалить</a></td>
     </tr>
     {% endfor %}
+    {% if not group.files %}<tr><td colspan="5" style="color: var(--ink-soft);">Пока пусто</td></tr>{% endif %}
   </table>
+  <div class="upload-row">
+    <input type="date" id="archive-upload-date-{{ group.base_folder }}" value="{{ today }}">
+    <input type="file" id="archive-upload-file-{{ group.base_folder }}" accept=".xlsx">
+    <button type="button" onclick="uploadToArchive('{{ group.base_folder }}')">Добавить в архив вручную</button>
+    <span class="upload-error" id="archive-upload-error-{{ group.base_folder }}"></span>
+  </div>
   {% endfor %}
-  {% if not archive_groups %}<p>Архив пока пуст — появится после первого рабочего запуска.</p>{% endif %}
+<script>
+function uploadToArchive(baseFolder) {
+  const fileInput = document.getElementById('archive-upload-file-' + baseFolder);
+  const dateInput = document.getElementById('archive-upload-date-' + baseFolder);
+  const errorEl = document.getElementById('archive-upload-error-' + baseFolder);
+  errorEl.textContent = '';
+
+  const file = fileInput.files[0];
+  if (!file) {
+    errorEl.textContent = 'Выберите файл';
+    return;
+  }
+  if (!dateInput.value) {
+    errorEl.textContent = 'Укажите дату снимка';
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('date', dateInput.value);
+
+  fetch('/archive/upload/' + encodeURIComponent(baseFolder), { method: 'POST', body: formData })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        errorEl.textContent = d.error;
+        return;
+      }
+      location.reload();
+    })
+    .catch(() => {
+      errorEl.textContent = 'Ошибка сети — попробуйте ещё раз';
+    });
+}
+</script>
 <script>
 function deleteArchiveFile(link) {
   const folder = link.dataset.folder;
