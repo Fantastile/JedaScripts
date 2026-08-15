@@ -556,6 +556,23 @@ PAGE_TEMPLATE = """
     background: var(--paper); color: var(--ink-soft); border: 1px solid var(--line);
     border-radius: 3px; padding: 1px 5px;
   }
+  .modal-overlay {
+    display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5);
+    align-items: center; justify-content: center; z-index: 1000;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal-box {
+    background: var(--paper-raised); border: 1px solid var(--line); border-radius: 6px;
+    padding: 22px 26px; max-width: 360px; text-align: center;
+  }
+  .modal-box p { margin: 0 0 16px; font-size: 14px; }
+  .modal-actions { display: flex; gap: 10px; justify-content: center; }
+  .modal-btn-test, .modal-btn-prod {
+    cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 600;
+    padding: 7px 14px; border-radius: 3px; border: 1px solid var(--line);
+  }
+  .modal-btn-test { background: var(--paper); color: var(--ink); }
+  .modal-btn-prod { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
   @keyframes state-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
   @media (prefers-reduced-motion: reduce) {
     .state.running .dot { animation: none; }
@@ -648,6 +665,16 @@ PAGE_TEMPLATE = """
     {% endfor %}
   </table>
 
+  <div id="test-modal-overlay" class="modal-overlay">
+    <div class="modal-box">
+      <p>Это тестовый или рабочий запуск?</p>
+      <div class="modal-actions">
+        <button type="button" class="modal-btn-test" id="modal-btn-test">Тестовый запуск</button>
+        <button type="button" class="modal-btn-prod" id="modal-btn-prod">Рабочий запуск</button>
+      </div>
+    </div>
+  </div>
+
 <script>
 function setState(key, cls, text, title) {
   const el = document.getElementById('state-' + key);
@@ -657,19 +684,29 @@ function setState(key, cls, text, title) {
 }
 
 function askIsTest() {
-  // Шаблонная строка (backtick) вместо конкатенации через экранированный перевод строки:
-  // внутри Python-строки PAGE_TEMPLATE такая управляющая последовательность схлопывается
-  // самим Python еще при разборе исходника, до всякого Jinja и JS, поэтому долетала бы
-  // до браузера уже настоящим переводом строки внутри JS-строки в одинарных кавычках,
-  // а такое JS не разрешает — из-за этого ломался синтаксис всего блока скрипта.
-  return confirm(`Это тестовый запуск?
+  // Свой модальный диалог вместо confirm() — у нативного диалога браузера нельзя
+  // подписать кнопки иначе как "OK"/"Отмена". Возвращает Promise<boolean>.
+  return new Promise(resolve => {
+    const overlay = document.getElementById('test-modal-overlay');
+    overlay.classList.add('open');
 
-OK — тестовый (результат уйдёт в отдельную папку "..._test", не попадёт в обычный список готовых файлов)
-Отмена — рабочий (обычный отчёт)`);
+    function choose(isTest) {
+      overlay.classList.remove('open');
+      testBtn.removeEventListener('click', onTest);
+      prodBtn.removeEventListener('click', onProd);
+      resolve(isTest);
+    }
+    const testBtn = document.getElementById('modal-btn-test');
+    const prodBtn = document.getElementById('modal-btn-prod');
+    const onTest = () => choose(true);
+    const onProd = () => choose(false);
+    testBtn.addEventListener('click', onTest);
+    prodBtn.addEventListener('click', onProd);
+  });
 }
 
-function runScript(key) {
-  const isTest = askIsTest();
+async function runScript(key) {
+  const isTest = await askIsTest();
   const periods = document.getElementById('periods-' + key).value;
   const btn = document.getElementById('btn-' + key);
   btn.disabled = true;
@@ -765,8 +802,8 @@ function updateTurnoverButton() {
   btn.disabled = !allOk;
 }
 
-function runTurnover() {
-  const isTest = askIsTest();
+async function runTurnover() {
+  const isTest = await askIsTest();
   const btn = document.getElementById('btn-turnover');
   btn.disabled = true;
   btn.dataset.running = '1';
