@@ -1055,6 +1055,8 @@ ARCHIVE_TEMPLATE = """
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
   th { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-soft); }
   td:first-child { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+  .delete-link { color: #b23a32; }
+  @media (prefers-color-scheme: dark) { .delete-link { color: #e07a71; } }
 </style>
 </head>
 <body>
@@ -1065,18 +1067,43 @@ ARCHIVE_TEMPLATE = """
   {% for group in archive_groups %}
   <h3>{{ group.label }}</h3>
   <table>
-    <tr><th>Файл</th><th>Обновлён</th><th>Размер</th><th></th></tr>
+    <tr><th>Файл</th><th>Обновлён</th><th>Размер</th><th></th><th></th></tr>
     {% for f in group.files %}
     <tr>
       <td>{{ f.name }}</td>
       <td>{{ f.modified }}</td>
       <td>{{ f.size_kb }} КБ</td>
       <td><a href="/download/{{ f.folder }}/{{ f.name }}">Скачать</a></td>
+      <td><a href="#" class="delete-link" data-folder="{{ f.folder }}" data-name="{{ f.name }}"
+             onclick="deleteArchiveFile(this); return false;">Удалить</a></td>
     </tr>
     {% endfor %}
   </table>
   {% endfor %}
   {% if not archive_groups %}<p>Архив пока пуст — появится после первого рабочего запуска.</p>{% endif %}
+<script>
+function deleteArchiveFile(link) {
+  const folder = link.dataset.folder;
+  const name = link.dataset.name;
+  if (!confirm(`Удалить файл «${name}» из архива? Это необратимо.`)) return;
+
+  link.textContent = 'Удаление…';
+  fetch('/delete/' + encodeURIComponent(folder) + '/' + encodeURIComponent(name), { method: 'POST' })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        alert('Не удалось удалить: ' + d.error);
+        link.textContent = 'Удалить';
+        return;
+      }
+      link.closest('tr').remove();
+    })
+    .catch(() => {
+      alert('Не удалось удалить файл — ошибка сети.');
+      link.textContent = 'Удалить';
+    });
+}
+</script>
 </body>
 </html>
 """
