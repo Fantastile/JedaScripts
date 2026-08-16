@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from datetime import datetime
@@ -12,14 +13,20 @@ import pandas as pd
 # по одной строке на снимок с суммарными показателями по всему аккаунту.
 #
 # Архив содержит копию КАЖДОГО рабочего запуска отчета по оборачиваемости —
-# если его гоняли чаще раза в неделю (вручную, для проверки и т.п.), в сводку
-# попадает только один снимок на каждые MIN_GAP_DAYS дней, чтобы не дублировать
-# соседние недели и не искажать разницу "неделя к неделе".
+# если его гоняли чаще раза в неделю (вручную, для проверки и т.п.), по
+# умолчанию в сводку попадает только один снимок на каждые MIN_GAP_DAYS дней
+# (чтобы не дублировать соседние недели и не искажать разницу "неделя к неделе").
+# Этот автоматический выбор можно переопределить вручную галочками "В сводке"
+# на странице /archive — переопределения хранятся в SELECTION_FILE
+# (reports_turnover_archive/.summary_selection.json, ключ — имя файла, значение
+# — true/false) и имеют приоритет над автоматическим выбором. ВНИМАНИЕ: та же
+# логика (MIN_GAP_DAYS + чтение SELECTION_FILE) продублирована в
+# web_dashboard/app.py (list_archive_groups/compute_turnover_summary_selection)
+# для отображения галочек — при изменении MIN_GAP_DAYS или формата
+# SELECTION_FILE нужно поправить оба места.
 #
-# Если сводка уже существует, новые запуски ДОПИСЫВАЮТ в нее только те архивные
-# снимки, что позже последней уже учтенной даты (с тем же фильтром MIN_GAP_DAYS) —
-# старые строки не пересчитываются. Если сводки еще нет — она строится с нуля из
-# всего архива. В обоих случаях это одна и та же кнопка "создать/обновить сводку".
+# Результат перезаписывается заново при каждом запуске (не дописывается) —
+# это одновременно и "создать сводку", и "обновить сводку".
 
 print("=" * 60)
 print("[СТАРТ] Сводный отчет по оборачиваемости (неделя к неделе)")
@@ -29,6 +36,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCHIVE_DIR = os.path.join(REPO_ROOT, "reports_turnover_archive")
 OUTPUT_DIR = os.path.join(REPO_ROOT, "reports_turnover")
 OUTPUT_PATH = os.path.join(OUTPUT_DIR, "Сводная_Оборачиваемость.xlsx")
+SELECTION_FILE = os.path.join(ARCHIVE_DIR, ".summary_selection.json")
 
 MIN_GAP_DAYS = 5
 
@@ -38,9 +46,9 @@ REQUIRED_COLUMNS = ["Название", "Остаток FBO", ORDERS_COL, "Ос�
                     "Платное хранение, шт"]
 
 # ==========================================
-# 1. СУЩЕСТВУЮЩАЯ СВОДКА + НОВЫЕ СНИМКИ ИЗ АРХИВА
+# 1. СПИСОК АРХИВНЫХ СНИМКОВ (АВТОВЫБОР + РУЧНЫЕ ПЕРЕОПРЕДЕЛЕНИЯ)
 # ==========================================
-print("[1/4] Проверка существующей сводки и поиск архивных отчетов...")
+print("[1/4] Поиск архивных отчетов оборачиваемости...")
 os.makedirs(ARCHIVE_DIR, exist_ok=True)
 
 date_prefix_pattern = re.compile(r'^(\d{4}-\d{2}-\d{2})_')
@@ -58,54 +66,49 @@ for name in os.listdir(ARCHIVE_DIR):
 candidates.sort(key=lambda c: c[0])
 print(f"[1/4] Найдено архивных файлов оборачиваемости: {len(candidates)}")
 
-# Если сводка уже есть, читаем ее (кроме служебной строки "Разница в % ...") и
-# дописываем только снимки позже последней уже учтенной даты — старые строки не
-# трогаем и не пересчитываем.
-existing_rows = []
+# Автоматический выбор: между соседними снимками, попадающими в сводку,
+# должно быть не меньше MIN_GAP_DAYS дней — более частые повторные прогоны
+# схлопываются в один (по умолчанию остается более ранний в паре).
+auto_selected = {}
 last_included_date = None
-if os.path.exists(OUTPUT_PATH):
-    try:
-        existing_df = pd.read_excel(OUTPUT_PATH)
-        existing_df = existing_df[pd.to_datetime(existing_df["Дата"], errors="coerce").notna()]
-        for _, r in existing_df.iterrows():
-            row = r.to_dict()
-            row["Дата"] = pd.to_datetime(row["Дата"]).date()
-            existing_rows.append(row)
-        if existing_rows:
-            last_included_date = existing_rows[-1]["Дата"]
-            print(f"  [=] Уже есть сводка: {len(existing_rows)} недель, последняя дата {last_included_date} — дописываю новые снимки после нее")
-    except Exception as exc:
-        print(f"  [!] Не удалось прочитать существующую сводку ({exc}) — пересобираю с нуля")
-        existing_rows = []
-        last_included_date = None
-
-# Между соседними снимками, попадающими в сводку, должно быть не меньше
-# MIN_GAP_DAYS дней — более частые повторные прогоны схлопываются в один.
-selected = []
 for snapshot_date, name in candidates:
-    if last_included_date is not None and snapshot_date <= last_included_date:
-        continue
     if last_included_date is None or (snapshot_date - last_included_date).days >= MIN_GAP_DAYS:
-        selected.append((snapshot_date, name))
+        auto_selected[name] = True
         last_included_date = snapshot_date
     else:
-        print(f"  [-] Пропускаю {name} — меньше {MIN_GAP_DAYS} дней после предыдущего снимка")
+        auto_selected[name] = False
 
-print(f"[1/4] Новых снимков для добавления в сводку: {len(selected)}")
+# Ручные переопределения с /archive (галочки "В сводке") имеют приоритет над
+# автоматическим выбором — снимаем нежелательный автовыбор (например, пятничный
+# отчет, который не оставляет 5+ дней до нужного понедельничного) и добавляем
+# те, что алгоритм пропустил.
+try:
+    with open(SELECTION_FILE, "r", encoding="utf-8") as f:
+        overrides = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError):
+    overrides = {}
 
-if not selected and not existing_rows:
-    print("\n[!!!] Нет ни одного архивного отчета оборачиваемости — сводку строить не из чего.")
-    print("      Сначала выполните хотя бы один рабочий (не тестовый) запуск отчета 'Оборачиваемость'.")
-    raise SystemExit(1)
+selected = []
+for snapshot_date, name in candidates:
+    is_selected = overrides.get(name, auto_selected[name])
+    if is_selected:
+        selected.append((snapshot_date, name))
+    else:
+        print(f"  [-] Пропускаю {name} — не входит в сводку (авто или вручную)")
+
+print(f"[1/4] Итого снимков для сводки: {len(selected)}")
 
 if not selected:
-    print("[1/4] Новых снимков нет — сводка уже актуальна, обновляю только оформление файла.")
+    print("\n[!!!] Нет ни одного архивного отчета оборачиваемости, отмеченного для сводки — строить не из чего.")
+    print("      Сначала выполните хотя бы один рабочий (не тестовый) запуск отчета 'Оборачиваемость',")
+    print("      либо проверьте галочки 'В сводке' на странице /archive.")
+    raise SystemExit(1)
 
 # ==========================================
-# 2. АГРЕГАЦИЯ КАЖДОГО НОВОГО СНИМКА В ОДНУ СТРОКУ
+# 2. АГРЕГАЦИЯ КАЖДОГО СНИМКА В ОДНУ СТРОКУ
 # ==========================================
-print("[2/4] Чтение и агрегация новых снимков...")
-new_rows = []
+print("[2/4] Чтение и агрегация каждого снимка...")
+rows = []
 for snapshot_date, name in selected:
     path = os.path.join(ARCHIVE_DIR, name)
     try:
@@ -143,7 +146,7 @@ for snapshot_date, name in selected:
     # (остаток по себестоимости / себестоимость проданного за период) * дней в периоде.
     turnover_overall = round(stock_cost_value / sold_cost_value * 28, 1) if sold_cost_value else 0
 
-    new_rows.append({
+    rows.append({
         "Дата": snapshot_date,
         "Остаток FBO": round(fbo_stock),
         "Заказы FBO за 28 дней": round(orders_28d),
@@ -159,9 +162,7 @@ for snapshot_date, name in selected:
     })
     print(f"  [+] {snapshot_date}: остаток {round(fbo_stock)} шт, заказы(28д) {round(orders_28d)} шт")
 
-print(f"[2/4] Новых строк собрано: {len(new_rows)}")
-
-rows = existing_rows + new_rows
+print(f"[2/4] Строк собрано: {len(rows)}")
 
 if not rows:
     print("\n[!!!] Ни один архивный файл не удалось агрегировать — сводку строить не из чего.")

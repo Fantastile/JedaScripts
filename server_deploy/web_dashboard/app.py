@@ -21,7 +21,9 @@ reports_grouped/reports_flat независимо от текущей рабоч
 """
 
 import gzip
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +100,64 @@ TURNOVER_UPLOADS = {
 }
 TURNOVER_INPUT_DIR = os.path.join(BASE_DIR, "reports_turnover_input")
 os.makedirs(TURNOVER_INPUT_DIR, exist_ok=True)
+
+# Какие снимки из reports_turnover_archive/ попадают в сводный отчет (кнопка
+# "Сводный отчёт" выше) — отображается галочками "В сводке" в архиве и
+# управляется отсюда же. По умолчанию используется автоматический выбор (не
+# меньше SUMMARY_MIN_GAP_DAYS дней между соседними снимками, см. ниже), но его
+# можно переопределить вручную — переопределения хранятся в SUMMARY_SELECTION_FILE
+# (имя файла -> true/false) и имеют приоритет над автовыбором.
+# ВНИМАНИЕ: turnover_scripts/turnover_summary.py (сам генератор сводки) читает
+# тот же SUMMARY_SELECTION_FILE и содержит независимую копию этой же логики
+# автовыбора — при изменении SUMMARY_MIN_GAP_DAYS или формата файла поправить
+# нужно оба места.
+SUMMARY_MIN_GAP_DAYS = 5
+SUMMARY_SELECTION_FILE = os.path.join(BASE_DIR, "reports_turnover_archive", ".summary_selection.json")
+SUMMARY_DATE_PREFIX_PATTERN = re.compile(r'^(\d{4}-\d{2}-\d{2})_')
+
+
+def load_summary_overrides():
+    if not os.path.exists(SUMMARY_SELECTION_FILE):
+        return {}
+    try:
+        with open(SUMMARY_SELECTION_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_summary_overrides(overrides):
+    os.makedirs(os.path.dirname(SUMMARY_SELECTION_FILE), exist_ok=True)
+    with open(SUMMARY_SELECTION_FILE, "w", encoding="utf-8") as f:
+        json.dump(overrides, f, ensure_ascii=False, indent=2)
+
+
+def compute_turnover_summary_selection(archive_filenames):
+    """Имя файла -> (дата снимка или None, входит ли в сводку). Файлы без даты
+    в начале имени (не по нашему формату) получают дату None и всегда False —
+    сам turnover_summary.py такие тоже пропускает."""
+    candidates = []
+    for name in archive_filenames:
+        match = SUMMARY_DATE_PREFIX_PATTERN.match(name)
+        if match:
+            candidates.append((datetime.strptime(match.group(1), "%Y-%m-%d").date(), name))
+    candidates.sort(key=lambda c: c[0])
+
+    auto_selected = {}
+    last_included_date = None
+    for snapshot_date, name in candidates:
+        if last_included_date is None or (snapshot_date - last_included_date).days >= SUMMARY_MIN_GAP_DAYS:
+            auto_selected[name] = True
+            last_included_date = snapshot_date
+        else:
+            auto_selected[name] = False
+
+    overrides = load_summary_overrides()
+    dates_by_name = {name: snapshot_date for snapshot_date, name in candidates}
+    return {
+        name: (dates_by_name.get(name), overrides.get(name, auto_selected.get(name, False)))
+        for name in archive_filenames
+    }
 
 # "Тестовый запуск" (см. run_script_in_background) кладёт результат в
 # "<папка>_test" рядом с обычной — те же 3 папки результатов, с суффиксом.
@@ -452,6 +512,35 @@ def delete_report(folder, filename):
         return {"error": "файл не найден"}, 404
 
     os.remove(target_path)
+
+    if folder == "reports_turnover_archive":
+        overrides = load_summary_overrides()
+        if filename in overrides:
+            del overrides[filename]
+            save_summary_overrides(overrides)
+
+    return {"ok": True}
+
+
+@app.post("/archive/summary_selection/<path:filename>")
+def set_summary_selection(filename):
+    # Ручная галочка "В сводке" на странице /archive — переопределяет
+    # автоматический выбор (см. compute_turnover_summary_selection) для одного
+    # конкретного файла в reports_turnover_archive. Хранится отдельно от самих
+    # отчетов (SUMMARY_SELECTION_FILE), не трогает содержимое xlsx.
+    filename = os.path.basename(filename.replace("\\", "/"))
+    archive_dir = os.path.join(BASE_DIR, "reports_turnover" + ARCHIVE_FOLDER_SUFFIX)
+    if not os.path.isfile(os.path.join(archive_dir, filename)):
+        return {"error": "файл не найден"}, 404
+
+    body = request.get_json(silent=True) or {}
+    if "selected" not in body:
+        return {"error": "не передано значение selected"}, 400
+    selected = bool(body["selected"])
+
+    overrides = load_summary_overrides()
+    overrides[filename] = selected
+    save_summary_overrides(overrides)
     return {"ok": True}
 
 
@@ -499,6 +588,8 @@ def list_files_in_folder(folder):
         return []
     files = []
     for name in os.listdir(directory):
+        if name.startswith("."):
+            continue  # служебные файлы вроде .summary_selection.json — не отчеты
         full_path = os.path.join(directory, name)
         if not os.path.isfile(full_path):
             continue
@@ -537,7 +628,18 @@ def list_archive_groups():
     groups = []
     for base_folder in REPORT_OUTPUT_FOLDERS:
         files = list_files_in_folder(base_folder + ARCHIVE_FOLDER_SUFFIX)
-        files.sort(key=lambda f: f["modified"], reverse=True)
+        if base_folder == "reports_turnover":
+            # Для оборачиваемости сортируем по дате снимка (а не по времени
+            # загрузки/генерации) — так соседние по дате отчеты идут рядом на
+            # экране, галочки "В сводке" читаются как единая понятная лента.
+            selection = compute_turnover_summary_selection([f["name"] for f in files])
+            for f in files:
+                snapshot_date, in_summary = selection[f["name"]]
+                f["snapshot_date"] = snapshot_date.isoformat() if snapshot_date else None
+                f["in_summary"] = in_summary
+            files.sort(key=lambda f: f["snapshot_date"] or f["modified"], reverse=True)
+        else:
+            files.sort(key=lambda f: f["modified"], reverse=True)
         groups.append({
             "base_folder": base_folder,
             "label": REPORT_GROUP_LABELS.get(base_folder, base_folder),
@@ -1172,11 +1274,29 @@ ARCHIVE_TEMPLATE = """
      см. форму под таблицей каждого вида отчета.</p>
   {% for group in archive_groups %}
   <h3>{{ group.label }}</h3>
+  {% if group.base_folder == 'reports_turnover' %}
+  <p style="font-size: 12.5px; color: var(--ink-soft); margin: 0 0 4px;">
+    "В сводке" — войдёт ли этот снимок в сводный отчёт (неделя к неделе). По умолчанию
+    выбирается автоматически (не меньше 5 дней между соседними снимками), галочку можно
+    поставить или снять вручную — выбор сохраняется и переживает перезагрузку страницы.
+  </p>
+  {% endif %}
   <table>
-    <tr><th>Файл</th><th>Обновлён</th><th>Размер</th><th></th><th></th></tr>
+    <tr>
+      <th>Файл</th>
+      {% if group.base_folder == 'reports_turnover' %}<th>В сводке</th>{% endif %}
+      <th>Обновлён</th><th>Размер</th><th></th><th></th>
+    </tr>
     {% for f in group.files %}
     <tr>
       <td>{{ f.name }}</td>
+      {% if group.base_folder == 'reports_turnover' %}
+      <td>
+        <input type="checkbox" class="summary-checkbox" data-name="{{ f.name }}"
+               {% if f.in_summary %}checked{% endif %}
+               onchange="toggleSummarySelection(this)">
+      </td>
+      {% endif %}
       <td>{{ f.modified }}</td>
       <td>{{ f.size_kb }} КБ</td>
       <td><a href="/download/{{ f.folder }}/{{ f.name }}">Скачать</a></td>
@@ -1184,7 +1304,9 @@ ARCHIVE_TEMPLATE = """
              onclick="deleteArchiveFile(this); return false;">Удалить</a></td>
     </tr>
     {% endfor %}
-    {% if not group.files %}<tr><td colspan="5" style="color: var(--ink-soft);">Пока пусто</td></tr>{% endif %}
+    {% if not group.files %}
+    <tr><td colspan="{% if group.base_folder == 'reports_turnover' %}6{% else %}5{% endif %}" style="color: var(--ink-soft);">Пока пусто</td></tr>
+    {% endif %}
   </table>
   <div class="upload-row">
     <input type="date" id="archive-upload-date-{{ group.base_folder }}" value="{{ today }}">
@@ -1225,6 +1347,32 @@ function uploadToArchive(baseFolder) {
     })
     .catch(() => {
       errorEl.textContent = 'Ошибка сети — попробуйте ещё раз';
+    });
+}
+</script>
+<script>
+function toggleSummarySelection(checkbox) {
+  const name = checkbox.dataset.name;
+  const selected = checkbox.checked;
+  checkbox.disabled = true;
+
+  fetch('/archive/summary_selection/' + encodeURIComponent(name), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({selected: selected}),
+  })
+    .then(r => r.json())
+    .then(d => {
+      checkbox.disabled = false;
+      if (d.error) {
+        checkbox.checked = !selected;
+        alert('Не удалось сохранить: ' + d.error);
+      }
+    })
+    .catch(() => {
+      checkbox.disabled = false;
+      checkbox.checked = !selected;
+      alert('Ошибка сети — попробуйте ещё раз');
     });
 }
 </script>
