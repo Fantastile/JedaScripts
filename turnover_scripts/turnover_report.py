@@ -604,8 +604,10 @@ print(f"[10/10] DataFrame собран: {len(df)} строк, {len(df.columns)} 
 
 reports_dir = os.path.join(REPO_ROOT, "reports_turnover")
 os.makedirs(reports_dir, exist_ok=True)
-period_range_label = f"{period_start_msk.strftime('%d.%m')}-{period_end_msk.strftime('%d.%m')}"
-output_filename = os.path.join(reports_dir, f"Отчет_Оборачиваемость_{period_range_label}.xlsx")
+# period_start_msk в имени не участвует — он всегда равен period_end_msk минус
+# 6 дней, отдельной информации не несет, только дублирует уже понятную по
+# period_end_msk (дате запуска) неделю.
+output_filename = os.path.join(reports_dir, f"Отчет_Оборачиваемость_{period_end_msk.strftime('%d.%m')}.xlsx")
 
 try:
     print(f"[10/10] Запись данных в файл: {output_filename}...")
