@@ -69,6 +69,7 @@ SCRIPTS = {
     "flat_months_groups":      ("flat_scripts/months_groups_report.py",    "reports_flat"),
     "turnover":                ("turnover_scripts/turnover_report.py",     "reports_turnover"),
     "turnover_summary":        ("turnover_scripts/turnover_summary.py",    "reports_turnover"),
+    "pricing":                 ("pricing_scripts/pricing_report.py",       "reports_pricing"),
 }
 
 # Подписи для кнопок на странице
@@ -83,6 +84,7 @@ LABELS = {
     "flat_months_groups":      "Месяцы · Группы",
     "turnover":                "Оборачиваемость",
     "turnover_summary":        "Сводный отчёт (неделя к неделе)",
+    "pricing":                 "Расчёт цены",
 }
 
 # Отчет об оборачиваемости берет часть колонок из отчетов Ozon, которые нельзя
@@ -475,6 +477,26 @@ def run_turnover_summary():
     return {"ok": True}
 
 
+@app.post("/run/pricing")
+def run_pricing():
+    # Как turnover: не берет "периодов" (нет CLI-аргумента у самого скрипта),
+    # но, в отличие от turnover, не требует ручных загрузок файлов — все данные
+    # идут из Ozon API и 1С. Поэтому тест/рабочий выбираем тем же модальным
+    # окном, что и остальные кнопки, а архивируем как обычный рабочий отчет
+    # (archive=True по умолчанию в run_script_in_background).
+    with run_lock:
+        if run_status["pricing"]["state"] == "running":
+            return {"error": "уже выполняется"}, 409
+        run_status["pricing"] = {"state": "running", "message": "", "started_at": time.time(), "log_file": None, "finished_date": None}
+
+    body = request.get_json(silent=True) or {}
+    is_test = bool(body.get("is_test", False))
+
+    thread = threading.Thread(target=run_script_in_background, args=("pricing", None, is_test), daemon=True)
+    thread.start()
+    return {"ok": True}
+
+
 @app.get("/status/<key>")
 def status(key):
     if key not in SCRIPTS:
@@ -579,6 +601,7 @@ REPORT_GROUP_LABELS = {
     "reports_grouped": "С группировкой",
     "reports_flat": "Без группировки",
     "reports_turnover": "Оборачиваемость",
+    "reports_pricing": "Расчёт цены",
 }
 
 
@@ -910,6 +933,20 @@ PAGE_TEMPLATE = """
     </div>
   </div>
 
+  <h2>Расчёт цены</h2>
+  <div class="grid">
+    <div class="card" style="grid-column: 1 / -1;">
+      <strong>{{ labels['pricing'] }}</strong>
+      <small>{{ scripts['pricing'][0] }}</small>
+      <div class="row">
+        <button id="btn-pricing" onclick="runPricing()">Запустить</button>
+        <span class="state {{ status['pricing'].state }}" id="state-pricing">
+          <span class="dot"></span><span class="label">{{ STATE_LABELS[status['pricing'].state] }}</span>
+        </span>
+      </div>
+    </div>
+  </div>
+
   <h2>Готовые файлы</h2>
   {% for group in report_groups %}
   <h3>{{ group.label }}</h3>
@@ -1130,6 +1167,32 @@ async function runTurnover() {
 document.querySelectorAll('#turnover-uploads input[type=file]').forEach(input => {
   input.addEventListener('change', updateTurnoverButton);
 });
+
+async function runPricing() {
+  const isTest = await askIsTest();
+  const btn = document.getElementById('btn-pricing');
+  btn.disabled = true;
+  setState('pricing', 'running', 'запускается…');
+
+  fetch('/run/pricing', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({is_test: isTest}),
+  })
+    .then(r => r.json())
+    .then(d => {
+      if (d.error) {
+        btn.disabled = false;
+        setState('pricing', 'error', 'ошибка', d.error);
+        return;
+      }
+      poll('pricing');
+    })
+    .catch(() => {
+      btn.disabled = false;
+      setState('pricing', 'error', 'ошибка сети', 'Не удалось связаться с сервером — попробуйте ещё раз');
+    });
+}
 
 function deleteReport(link) {
   const folder = link.dataset.folder;
