@@ -1,10 +1,13 @@
 import os
 import re
 import time
+from datetime import datetime, timezone, timedelta
 
 import requests
 import pandas as pd
 from dotenv import load_dotenv
+
+MSK = timezone(timedelta(hours=3))
 
 # ==========================================
 # 1. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -377,7 +380,8 @@ df = pd.DataFrame(rows, columns=COLUMNS)
 
 reports_dir = os.path.join(REPO_ROOT, "reports_pricing")
 os.makedirs(reports_dir, exist_ok=True)
-output_filename = os.path.join(reports_dir, "Отчет_Расчет_Цены.xlsx")
+generated_at = datetime.now(MSK).strftime('%d.%m.%Y_%H-%M')
+output_filename = os.path.join(reports_dir, f"Отчет_Расчет_Цены_{generated_at}.xlsx")
 
 try:
     print(f"[6/6] Запись данных в файл: {output_filename}...")
