@@ -15,28 +15,97 @@ print("=" * 60)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-print("[1/7] Загрузка настроек и ключей из keys.env...")
+print("[1/6] Загрузка настроек и ключей из keys.env...")
 load_dotenv(os.path.join(REPO_ROOT, 'keys.env'))
 CLIENT_ID = os.getenv("CLIENT_ID")
 API_KEY = os.getenv("API_KEY")
 LOGIN = os.getenv("LOGIN")
 PASSWORD = os.getenv("PASSWORD")
-print(f"[1/7] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID else 'ОТСУТСТВУЕТ'}, "
+print(f"[1/6] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID else 'ОТСУТСТВУЕТ'}, "
       f"API_KEY: {'есть' if API_KEY else 'ОТСУТСТВУЕТ'}, "
       f"LOGIN: {'есть' if LOGIN else 'ОТСУТСТВУЕТ'})")
 
 OZON_BASE_URL = "https://api-seller.ozon.ru"
-URL_PRODUCT_LIST = '/v3/product/list'
-URL_PRODUCT_INFO_LIST = '/v3/product/info/list'
+URL_PRODUCT_ATTRIBUTES = '/v4/product/info/attributes'
 URL_PRODUCT_STOCKS = '/v4/product/info/stocks'
 URL_PRODUCT_PRICES = '/v5/product/info/prices'
 BATCH_SIZE = 500
 
-# Проценты, которые пока не берутся из API (нет источника/фиксированы бизнесом) —
-# см. обсуждение в чате с пользователем перед созданием этого скрипта.
-ACQUIRING_PERCENT = 1.5
-ADVERTISING_PERCENT = 5.0
-TARGET_MARGIN_PERCENT = 25.0
+# Проценты/суммы, фиксированные бизнесом (пока нет источника в API/1С) —
+# см. переписку с Дмитрием Павшенко от 17.08.2026.
+DELIVERY_TO_PICKUP_RUB = 25.0     # "Доставка до места выдачи"
+OTHER_DEDUCTIONS_PERCENT = 3.0    # "Другие удержания" (включает эквайринг)
+STORAGE_PERCENT = 0.5             # "Хранение"
+ADVERTISING_PERCENT = 5.0         # "Реклама"
+TARGET_MARGIN_PERCENT = 25.0      # "Маржа" — основная расчетная цена
+MIN_MARGIN_PERCENT = 5.0          # "Мин маржа" — минимальная цена продажи
+
+# Таблица логистики по объему товара (лист "логистика" в примере от Дмитрия,
+# 17.08.2026) — Ozon не отдает готовую сумму логистики per-SKU, только сырые
+# компоненты по FBO/FBS с разбросом min/max (см. предыдущую версию скрипта в
+# git-истории). Дмитрий вместо этого считает логистику по объему товара через
+# отдельную тарифную сетку — таблица зашита ниже как список
+# (нижняя_граница_литры, стоимость_руб), отсортирована по возрастанию границы.
+LOGISTICS_TIERS = [
+    (0.01, 82.3225806451613),
+    (0.201, 91.0),
+    (0.401, 96.87096774193549),
+    (0.601, 96.87096774193549),
+    (0.801, 99.09677419354838),
+    (1.001, 105.74193548387096),
+    (1.251, 116.25806451612904),
+    (1.501, 116.25806451612904),
+    (1.751, 116.25806451612904),
+    (2.001, 118.0),
+    (3.001, 138.19354838709677),
+    (4.001, 164.06451612903226),
+    (5.001, 164.6451612903226),
+    (6.001, 185.48387096774192),
+    (7.001, 190.4516129032258),
+    (8.001, 194.48387096774192),
+    (9.001, 194.61290322580646),
+    (10.001, 200.61290322580646),
+    (11.001, 200.61290322580646),
+    (12.001, 205.09677419354838),
+    (13.001, 215.29032258064515),
+    (14.001, 234.1290322580645),
+    (15.001, 252.67741935483872),
+    (17.001, 281.8709677419355),
+    (20.001, 326.0967741935484),
+    (25.001, 380.83870967741933),
+    (30.001, 434.35483870967744),
+    (35.001, 487.1290322580645),
+    (40.001, 543.7096774193549),
+    (45.001, 596.3870967741935),
+    (50.001, 636.7096774193549),
+    (60.001, 738.8064516129032),
+    (70.001, 849.0967741935484),
+    (80.001, 960.7741935483871),
+    (90.001, 1077.9032258064517),
+    (100.001, 1229.1290322580646),
+    (125.001, 1452.774193548387),
+    (150.001, 1684.774193548387),
+    (175.001, 1959.483870967742),
+    (200.001, 2977.4193548387098),
+    (400.001, 4415.290322580645),
+    (600.001, 5890.419354838709),
+    (800.001, 7188.8387096774195),
+]
+
+
+def logistics_by_volume(volume_liters):
+    """Стоимость логистики по объему товара — берем тариф последней границы
+    из LOGISTICS_TIERS, не превышающей volume_liters. Товары меньше самой
+    маленькой границы (0.01 л, обычно значит объем не заполнен в карточке)
+    все равно получают тариф первой строки — так дешевле ошибиться, чем
+    оставить логистику нулевой."""
+    tier_cost = LOGISTICS_TIERS[0][1]
+    for lower_bound, cost in LOGISTICS_TIERS:
+        if volume_liters >= lower_bound:
+            tier_cost = cost
+        else:
+            break
+    return tier_cost
 
 
 def ozon_post(path: str, payload: dict, max_retries: int = 5) -> dict:
@@ -77,67 +146,80 @@ def clean_offer_id(raw_id: str) -> str:
     """Схлопывает размерные/вариантные суффиксы артикула в один базовый артикул
     (например AB-123-42, AB-123-XL -> AB-123) — та же логика, что в
     grouped_scripts/weeks_groups_report.py и turnover_scripts/turnover_report.py,
-    нужна тут по той же причине: 1С хранит закупочную цену на уровне базового
-    товара, без размера."""
+    нужна тут по той же причине: 1С хранит закупочную цену и Brand/Group/Subgroup
+    на уровне базового товара, без размера."""
     if not raw_id:
         return ""
     pattern = r'-(\d+[A-Za-z]+|[A-Za-z]+|\d{2})$'
     return re.sub(pattern, '', raw_id)
 
 
-def avg(*values):
-    return sum(values) / len(values)
+def calculated_price(cost_price, logistics_rub, commission_percent, margin_percent):
+    """Цена = (Закупка + Логистика + Доставка до места выдачи) /
+    (1 - (Комиссия + Реклама + Другие удержания + Хранение + Маржа)).
+    Возвращает None, если сумма процентов в знаменателе >= 100% — формула
+    физически не решается (см. отдельное предупреждение в консоли).
+    Не округляется — округленная цена нужна только для "Выгружаем" (см. ниже),
+    остальные ценовые колонки в образце от Дмитрия оставлены с полной точностью."""
+    total_percent = commission_percent + ADVERTISING_PERCENT + OTHER_DEDUCTIONS_PERCENT + STORAGE_PERCENT + margin_percent
+    denominator = 1 - total_percent / 100
+    if denominator <= 0:
+        return None
+    return (cost_price + logistics_rub + DELIVERY_TO_PICKUP_RUB) / denominator
 
 
 # ==========================================
-# 2. СПИСОК АРТИКУЛОВ ИЗ OZON
+# 2. КАРТОЧКИ ТОВАРОВ ИЗ OZON (АРТИКУЛ, SKU, ГАБАРИТЫ И Т.Д.)
 # ==========================================
-print("[2/7] Запрос списка товаров из Ozon (постранично)...")
-offer_ids = []
-payload = {"filter": {"visibility": "ALL"}, "last_id": "", "limit": 1000}
+# /v4/product/info/attributes без фильтра по offer_id отдает сразу весь каталог
+# постранично (last_id, как /v3/product/list) — не нужен отдельный вызов
+# /v3/product/list, этот эндпоинт и так возвращает offer_id/id/sku/название/
+# штрихкод/габариты одним запросом на карточку.
+print("[2/6] Запрос карточек товаров из Ozon (постранично)...")
+product_info_map = {}
+payload = {"filter": {"visibility": "ALL"}, "limit": 1000, "last_id": ""}
 page = 0
 while True:
     page += 1
-    result = ozon_post(URL_PRODUCT_LIST, payload)
-    items = result.get('result', {}).get('items', [])
-    offer_ids += [item['offer_id'] for item in items if item.get('offer_id')]
-    print(f"  [Ozon] Страница {page}: получено {len(items)} товаров (всего: {len(offer_ids)})")
+    result = ozon_post(URL_PRODUCT_ATTRIBUTES, payload)
+    items = result.get('result', [])
+    for item in items:
+        offer_id = item.get('offer_id')
+        if offer_id:
+            product_info_map[offer_id] = item
+    print(f"  [Ozon] Страница {page}: получено {len(items)} карточек (всего: {len(product_info_map)})")
 
-    last_id = result.get('result', {}).get('last_id', '')
+    last_id = result.get('last_id', '')
     if last_id and len(items) == payload['limit']:
         payload['last_id'] = last_id
     else:
         break
 
-print(f"[2/7] Итого артикулов из Ozon: {len(offer_ids)}")
+offer_ids = list(product_info_map.keys())
+print(f"[2/6] Итого артикулов из Ozon: {len(offer_ids)}")
+
+
+def volume_liters(item):
+    """Объем товара в литрах = произведение габаритов упаковки (мм) / 1_000_000
+    (1 л = 1_000_000 мм³). dimension_unit у Ozon почти всегда 'mm' — если
+    вдруг встретится другая единица, объем не считаем (0) и товар получит
+    минимальный тариф логистики, а не ошибочно завышенный/заниженный."""
+    if item.get('dimension_unit') != 'mm':
+        return 0
+    height = item.get('height', 0) or 0
+    depth = item.get('depth', 0) or 0
+    width = item.get('width', 0) or 0
+    return height * depth * width / 1_000_000
+
 
 # ==========================================
-# 3. НАЗВАНИЯ ТОВАРОВ ИЗ OZON
+# 3. ОСТАТКИ, ДОСТУПНЫЕ К ПРОДАЖЕ (FBO/FBS)
 # ==========================================
-print("[3/7] Запрос названий карточек товаров из Ozon (пачками)...")
-ozon_names_map = {}
-for i in range(0, len(offer_ids), BATCH_SIZE):
-    batch = offer_ids[i:i + BATCH_SIZE]
-    result = ozon_post(URL_PRODUCT_INFO_LIST, {"offer_id": batch})
-    items = result.get('items', [])
-    for item in items:
-        offer_id = item.get('offer_id')
-        if offer_id:
-            ozon_names_map[offer_id] = item.get('name', '')
-    print(f"  [Ozon] Пачка {i // BATCH_SIZE + 1}: получено {len(items)} названий (всего: {len(ozon_names_map)})")
-
-print(f"[3/7] Получено названий: {len(ozon_names_map)} из {len(offer_ids)} артикулов.")
-
-# ==========================================
-# 4. ОСТАТКИ FBO/FBS
-# ==========================================
-# /v4/product/info/stocks отдает остатки сразу по обеим схемам (type: fbo/fbs,
-# present/reserved) — проверено вживую перед написанием скрипта. Для
-# оборачиваемости (turnover_report.py) отдельно используется /v2/analytics/
-# stock_on_warehouses для FBO — это устоявшийся, уже проверенный источник для
-# того отчета, трогать его не нужно; здесь же нужны сразу оба канала одним
-# запросом, так удобнее.
-print("[4/7] Запрос остатков FBO/FBS (постранично)...")
+# "Доступно к продаже" — это present МИНУС reserved (reserved уже разобран по
+# текущим заказам/отгрузкам и не может быть продан повторно), в отличие от
+# turnover_report.py, где "Остаток" — это present + reserved (весь физический
+# остаток на складе, включая уже зарезервированный под заказы).
+print("[3/6] Запрос остатков, доступных к продаже FBO/FBS (постранично)...")
 stock_fbo_map = {}
 stock_fbs_map = {}
 for i in range(0, len(offer_ids), BATCH_SIZE):
@@ -152,33 +234,22 @@ for i in range(0, len(offer_ids), BATCH_SIZE):
             if not offer_id:
                 continue
             for stock_row in item.get('stocks', []):
-                on_hand = stock_row.get('present', 0) + stock_row.get('reserved', 0)
+                available = max(0, stock_row.get('present', 0) - stock_row.get('reserved', 0))
                 if stock_row.get('type') == 'fbo':
-                    stock_fbo_map[offer_id] = stock_fbo_map.get(offer_id, 0) + on_hand
+                    stock_fbo_map[offer_id] = stock_fbo_map.get(offer_id, 0) + available
                 elif stock_row.get('type') == 'fbs':
-                    stock_fbs_map[offer_id] = stock_fbs_map.get(offer_id, 0) + on_hand
+                    stock_fbs_map[offer_id] = stock_fbs_map.get(offer_id, 0) + available
         cursor = result.get('cursor', '')
         if not cursor or len(items) < BATCH_SIZE:
             break
     print(f"  [Ozon] Пачка {i // BATCH_SIZE + 1}: остатки получены (всего FBO: {len(stock_fbo_map)}, FBS: {len(stock_fbs_map)})")
 
-print(f"[4/7] Остатки получены для {len(set(stock_fbo_map) | set(stock_fbs_map))} артикулов.")
+print(f"[3/6] Остатки получены для {len(set(stock_fbo_map) | set(stock_fbs_map))} артикулов.")
 
 # ==========================================
-# 5. ЦЕНЫ, КОМИССИЯ И ЛОГИСТИКА
+# 4. ЦЕНЫ И КОМИССИЯ (FBO/FBS ОТДЕЛЬНО)
 # ==========================================
-# /v5/product/info/prices отдает per-SKU комиссию Ozon (commissions.sales_percent_fbo/
-# _fbs) и разбивку логистических затрат в рублях отдельно по FBO и FBS —
-# fbo_direct_flow_trans_min/max_amount (доставка до склада Ozon), fbo_deliv_to_
-# customer_amount (последняя миля), и аналоги fbs_*. Часть значений — диапазон
-# (min/max), единого числа Ozon не дает.
-#
-# ВНИМАНИЕ: по договоренности с пользователем на 16.08.2026 диапазон min/max
-# усредняется в одно число, а итоговая логистика/комиссия — это среднее между
-# FBO- и FBS-вариантом (не выбор одного канала). Это осознанное упрощение —
-# если в будущем захочется точности (например, считать по каналу, где реально
-# лежит остаток), эту логику нужно будет пересмотреть.
-print("[5/7] Запрос цен/комиссии/логистики (постранично)...")
+print("[4/6] Запрос цен/комиссии (постранично)...")
 price_info_map = {}
 for i in range(0, len(offer_ids), BATCH_SIZE):
     batch = offer_ids[i:i + BATCH_SIZE]
@@ -196,31 +267,19 @@ for i in range(0, len(offer_ids), BATCH_SIZE):
             break
     print(f"  [Ozon] Пачка {i // BATCH_SIZE + 1}: цены получены (всего: {len(price_info_map)})")
 
-print(f"[5/7] Цены/комиссия получены для {len(price_info_map)} из {len(offer_ids)} артикулов.")
-
-
-def calc_logistics_rub(price_info):
-    c = price_info.get("commissions", {})
-    fbo_trans = avg(c.get("fbo_direct_flow_trans_min_amount", 0), c.get("fbo_direct_flow_trans_max_amount", 0))
-    fbo_total = fbo_trans + c.get("fbo_deliv_to_customer_amount", 0)
-    fbs_trans = avg(c.get("fbs_direct_flow_trans_min_amount", 0), c.get("fbs_direct_flow_trans_max_amount", 0))
-    fbs_first_mile = avg(c.get("fbs_first_mile_min_amount", 0), c.get("fbs_first_mile_max_amount", 0))
-    fbs_total = fbs_trans + c.get("fbs_deliv_to_customer_amount", 0) + fbs_first_mile
-    return avg(fbo_total, fbs_total)
-
-
-def calc_commission_percent(price_info):
-    c = price_info.get("commissions", {})
-    return avg(c.get("sales_percent_fbo", 0), c.get("sales_percent_fbs", 0))
-
+print(f"[4/6] Цены/комиссия получены для {len(price_info_map)} из {len(offer_ids)} артикулов.")
 
 # ==========================================
-# 6. ЗАКУПОЧНАЯ ЦЕНА ИЗ 1С
+# 5. ЗАКУПОЧНАЯ ЦЕНА, РРЦ, БРЕНД/КАТЕГОРИЯ ИЗ 1С
 # ==========================================
-print("[6/7] Запрос каталога из 1C...")
+# Бренд/Категория/Тип берутся из 1С (Brand/Group/Subgroup) — тот же источник,
+# что уже используется в grouped_scripts и turnover_report.py, а не из
+# собственной категорийной сетки Ozon (description_category_id/type_id) —
+# так проще и не требует отдельного похода за деревом категорий Ozon.
+print("[5/6] Запрос каталога из 1C...")
 request_result_1C = post_1C(LOGIN, PASSWORD)
 items_info_from_1C = request_result_1C[0]['Stocks']
-print(f"[6/7] Получено {len(items_info_from_1C)} позиций из 1C.")
+print(f"[5/6] Получено {len(items_info_from_1C)} позиций из 1C.")
 
 stocks_1C_map = {}
 for stock_item in items_info_from_1C:
@@ -229,13 +288,18 @@ for stock_item in items_info_from_1C:
         articul = clean_offer_id(str(raw_articul))
         stocks_1C_map[articul] = stock_item
 
+
+def parse_1c_number(raw):
+    return float(raw.replace(',', '.')) if raw else 0
+
+
 # ==========================================
-# 7. СБОРКА СТРОК И РАСЧЕТ ЦЕНЫ
+# 6. СБОРКА СТРОК И РАСЧЕТ ЦЕН
 # ==========================================
-print("[7/7] Сборка строк и расчет цены...")
+print("[6/6] Сборка строк и расчет цен...")
 rows = []
 skipped_no_1c = 0
-skipped_no_denominator = 0
+denominator_issues = 0
 for offer_id in offer_ids:
     base_id = clean_offer_id(offer_id)
     stock_1C = stocks_1C_map.get(base_id)
@@ -243,52 +307,80 @@ for offer_id in offer_ids:
         skipped_no_1c += 1
         continue
 
-    cost_price_raw = stock_1C.get('CenaSeb', '')
-    cost_price = float(cost_price_raw.replace(',', '.')) if cost_price_raw else 0
+    cost_price = parse_1c_number(stock_1C.get('CenaSeb', ''))
+    rrc = parse_1c_number(stock_1C.get('CenaRRC', ''))
 
+    product_info = product_info_map.get(offer_id, {})
     price_info = price_info_map.get(offer_id, {})
-    logistics_rub = round(calc_logistics_rub(price_info), 2) if price_info else 0
-    commission_percent = round(calc_commission_percent(price_info), 2) if price_info else 0
+    commissions = price_info.get("commissions", {})
+    price_block = price_info.get("price", {})
 
-    total_percent = commission_percent + ACQUIRING_PERCENT + ADVERTISING_PERCENT + TARGET_MARGIN_PERCENT
-    denominator = 1 - total_percent / 100
-    if denominator <= 0:
-        skipped_no_denominator += 1
-        calculated_price = None
-    else:
-        calculated_price = round((cost_price + logistics_rub) / denominator)
+    volume = volume_liters(product_info)
+    logistics_rub = round(logistics_by_volume(volume), 2)
+    fbo_percent = commissions.get("sales_percent_fbo", 0)
+    fbs_percent = commissions.get("sales_percent_fbs", 0)
+
+    price_fbo = calculated_price(cost_price, logistics_rub, fbo_percent, TARGET_MARGIN_PERCENT)
+    price_fbs = calculated_price(cost_price, logistics_rub, fbs_percent, TARGET_MARGIN_PERCENT)
+    min_price_fbo = calculated_price(cost_price, logistics_rub, fbo_percent, MIN_MARGIN_PERCENT)
+    min_price_fbs = calculated_price(cost_price, logistics_rub, fbs_percent, MIN_MARGIN_PERCENT)
+    if price_fbo is None or price_fbs is None or min_price_fbo is None or min_price_fbs is None:
+        denominator_issues += 1
 
     rows.append({
         "Артикул": offer_id,
-        "Наименование товара": ozon_names_map.get(offer_id, ''),
-        "Закупочная цена": cost_price,
-        "Остаток FBO": stock_fbo_map.get(offer_id, 0),
-        "Остаток FBS": stock_fbs_map.get(offer_id, 0),
-        "Логистика, ₽": logistics_rub,
-        "Вознаграждение Ozon, %": commission_percent,
-        "Эквайринг, %": ACQUIRING_PERCENT,
-        "Реклама, %": ADVERTISING_PERCENT,
-        "Целевая маржа, %": TARGET_MARGIN_PERCENT,
-        "Расчётная цена продажи": calculated_price,
+        "Ozon Product ID": product_info.get('id', ''),
+        "SKU": product_info.get('sku', ''),
+        "Штрихкод (Серийный номер / EAN)": product_info.get('barcode', ''),
+        "Название товара": product_info.get('name', ''),
+        "Бренд": stock_1C.get('Brand', ''),
+        "Категория": stock_1C.get('Group', ''),
+        "Тип": stock_1C.get('Subgroup', ''),
+        "Объем товара, л": round(volume, 2),
+        "Объемный вес, кг": price_info.get('volume_weight', 0),
+        "Доступно к продаже по схеме FBO, шт.": stock_fbo_map.get(offer_id, 0),
+        "Доступно к продаже по схеме FBS, шт.": stock_fbs_map.get(offer_id, 0),
+        "Текущая цена с учетом скидки, ₽": price_block.get('price', 0),
+        "Цена акционная": price_block.get('marketing_seller_price', 0),
+        "Закупка": cost_price,
+        "FBO, %": fbo_percent,
+        "FBS, %": fbs_percent,
+        "Доставка до места выдачи": DELIVERY_TO_PICKUP_RUB,
+        "Логистика": logistics_rub,
+        "Другие удержания": OTHER_DEDUCTIONS_PERCENT,
+        "Хранение": STORAGE_PERCENT,
+        "Реклама": ADVERTISING_PERCENT,
+        "Маржа": TARGET_MARGIN_PERCENT,
+        "Цена ФБО": price_fbo,
+        "Цена ФБС": price_fbs,
+        "Выгружаем": round(price_fbo) if price_fbo is not None else None,
+        "РРЦ": rrc,
+        "Мин маржа": MIN_MARGIN_PERCENT,
+        "Мин. цена ФБО": min_price_fbo,
+        "Мин. цена ФБС": min_price_fbs,
     })
 
-print(f"[7/7] Строк собрано: {len(rows)}. Пропущено без совпадения в 1С: {skipped_no_1c}.")
-if skipped_no_denominator:
-    print(f"[7/7] [!] У {skipped_no_denominator} товаров сумма процентов (комиссия+эквайринг+реклама+маржа) >= 100% — "
-          f"цену по формуле посчитать нельзя, оставлено пустым.")
+print(f"[6/6] Строк собрано: {len(rows)}. Пропущено без совпадения в 1С: {skipped_no_1c}.")
+if denominator_issues:
+    print(f"[6/6] [!] У {denominator_issues} товаров сумма процентов в знаменателе (комиссия+реклама+удержания+"
+          f"хранение+маржа) >= 100% — хотя бы одну из цен по формуле посчитать нельзя, оставлено пустым.")
 
-df = pd.DataFrame(rows, columns=[
-    "Артикул", "Наименование товара", "Закупочная цена", "Остаток FBO", "Остаток FBS",
-    "Логистика, ₽", "Вознаграждение Ozon, %", "Эквайринг, %", "Реклама, %",
-    "Целевая маржа, %", "Расчётная цена продажи",
-])
+COLUMNS = [
+    "Артикул", "Ozon Product ID", "SKU", "Штрихкод (Серийный номер / EAN)", "Название товара",
+    "Бренд", "Категория", "Тип", "Объем товара, л", "Объемный вес, кг",
+    "Доступно к продаже по схеме FBO, шт.", "Доступно к продаже по схеме FBS, шт.",
+    "Текущая цена с учетом скидки, ₽", "Цена акционная", "Закупка", "FBO, %", "FBS, %",
+    "Доставка до места выдачи", "Логистика", "Другие удержания", "Хранение", "Реклама", "Маржа",
+    "Цена ФБО", "Цена ФБС", "Выгружаем", "РРЦ", "Мин маржа", "Мин. цена ФБО", "Мин. цена ФБС",
+]
+df = pd.DataFrame(rows, columns=COLUMNS)
 
 reports_dir = os.path.join(REPO_ROOT, "reports_pricing")
 os.makedirs(reports_dir, exist_ok=True)
 output_filename = os.path.join(reports_dir, "Отчет_Расчет_Цены.xlsx")
 
 try:
-    print(f"[7/7] Запись данных в файл: {output_filename}...")
+    print(f"[6/6] Запись данных в файл: {output_filename}...")
     df.to_excel(output_filename, index=False)
 
     import openpyxl
@@ -304,12 +396,8 @@ try:
     thin_side = Side(border_style="thin", color="D3D3D3")
     grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    numeric_columns = {
-        "Закупочная цена", "Остаток FBO", "Остаток FBS", "Логистика, ₽",
-        "Вознаграждение Ozon, %", "Эквайринг, %", "Реклама, %", "Целевая маржа, %",
-        "Расчётная цена продажи",
-    }
-    numeric_col_idxs = {col_idx for col_idx, cell in enumerate(ws[1], start=1) if cell.value in numeric_columns}
+    text_columns = {"Артикул", "Штрихкод (Серийный номер / EAN)", "Название товара", "Бренд", "Категория", "Тип"}
+    numeric_col_idxs = {col_idx for col_idx, cell in enumerate(ws[1], start=1) if cell.value not in text_columns}
 
     for cell in ws[1]:
         cell.font = font_bold
