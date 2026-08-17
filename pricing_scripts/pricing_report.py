@@ -380,7 +380,7 @@ df = pd.DataFrame(rows, columns=COLUMNS)
 
 reports_dir = os.path.join(REPO_ROOT, "reports_pricing")
 os.makedirs(reports_dir, exist_ok=True)
-generated_at = datetime.now(MSK).strftime('%d.%m.%Y_%H-%M')
+generated_at = datetime.now(MSK).strftime('%d.%m.%Y_%H:%M')
 output_filename = os.path.join(reports_dir, f"Отчет_Расчет_Цены_{generated_at}.xlsx")
 
 try:
