@@ -162,13 +162,12 @@ def calculated_price(cost_price, logistics_rub, commission_percent, margin_perce
     (1 - (Комиссия + Реклама + Другие удержания + Хранение + Маржа)).
     Возвращает None, если сумма процентов в знаменателе >= 100% — формула
     физически не решается (см. отдельное предупреждение в консоли).
-    Не округляется — округленная цена нужна только для "Выгружаем" (см. ниже),
-    остальные ценовые колонки в образце от Дмитрия оставлены с полной точностью."""
+    Округляется до целого рубля (без копеек) — по просьбе пользователя от 18.08.2026."""
     total_percent = commission_percent + ADVERTISING_PERCENT + OTHER_DEDUCTIONS_PERCENT + STORAGE_PERCENT + margin_percent
     denominator = 1 - total_percent / 100
     if denominator <= 0:
         return None
-    return (cost_price + logistics_rub + DELIVERY_TO_PICKUP_RUB) / denominator
+    return round((cost_price + logistics_rub + DELIVERY_TO_PICKUP_RUB) / denominator)
 
 
 # ==========================================
@@ -380,7 +379,7 @@ df = pd.DataFrame(rows, columns=COLUMNS)
 
 reports_dir = os.path.join(REPO_ROOT, "reports_pricing")
 os.makedirs(reports_dir, exist_ok=True)
-generated_at = datetime.now(MSK).strftime('%d.%m.%Y_%H:%M')
+generated_at = datetime.now(MSK).strftime('%d.%m.%Y')
 output_filename = os.path.join(reports_dir, f"Отчет_Расчет_Цены_{generated_at}.xlsx")
 
 try:
