@@ -119,7 +119,16 @@ def ozon_post(path: str, payload: dict, max_retries: int = 5) -> dict:
     }
     url = f"{OZON_BASE_URL}{path}"
     for attempt in range(1, max_retries + 1):
-        resp = requests.post(url, headers=headers, json=payload)
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+        except requests.exceptions.RequestException as exc:
+            if attempt < max_retries:
+                wait_seconds = attempt * 2
+                print(f"    [!] Сетевая ошибка на {path} ({exc}), жду {wait_seconds} с и пробую снова "
+                      f"(попытка {attempt}/{max_retries})...")
+                time.sleep(wait_seconds)
+                continue
+            raise
         if resp.status_code == 429 and attempt < max_retries:
             wait_seconds = attempt * 2
             print(f"    [!] 429 Too Many Requests на {path}, жду {wait_seconds} с и пробую снова "
@@ -139,7 +148,7 @@ def post_1C(login: str, password: str):
     headers = {"Content-Type": "application/json"}
     url = "http://ts.jedatools.ru:8080/UT11_Jeda/hs/service/get_stock/"
     print(f"[API >>] GET {url}")
-    resp = requests.get(url, headers=headers, auth=(login, password))
+    resp = requests.get(url, headers=headers, auth=(login, password), timeout=60)
     resp.raise_for_status()
     print(f"[API <<] 1C -> статус {resp.status_code}")
     return resp.json()
@@ -168,6 +177,16 @@ def calculated_price(cost_price, logistics_rub, commission_percent, margin_perce
     if denominator <= 0:
         return None
     return round((cost_price + logistics_rub + DELIVERY_TO_PICKUP_RUB) / denominator)
+
+
+def format_percent(value):
+    """Дописывает '%' к числу для вывода в Excel — иначе в таблице непонятно,
+    например, 25 в колонке 'Маржа' (проценты) от 25 в 'Доставка до места
+    выдачи' (рубли). Только для отображения — в саму формулу расчета цены
+    (calculated_price) идут исходные float-проценты, не эта строка."""
+    if value == int(value):
+        return f"{int(value)}%"
+    return f"{value}%"
 
 
 # ==========================================
@@ -345,19 +364,19 @@ for offer_id in offer_ids:
         "Текущая цена с учетом скидки, ₽": price_block.get('price', 0),
         "Цена акционная": price_block.get('marketing_seller_price', 0),
         "Закупка": cost_price,
-        "FBO, %": fbo_percent,
-        "FBS, %": fbs_percent,
+        "FBO, %": format_percent(fbo_percent),
+        "FBS, %": format_percent(fbs_percent),
         "Доставка до места выдачи": DELIVERY_TO_PICKUP_RUB,
         "Логистика": logistics_rub,
-        "Другие удержания": OTHER_DEDUCTIONS_PERCENT,
-        "Хранение": STORAGE_PERCENT,
-        "Реклама": ADVERTISING_PERCENT,
-        "Маржа": TARGET_MARGIN_PERCENT,
+        "Другие удержания": format_percent(OTHER_DEDUCTIONS_PERCENT),
+        "Хранение": format_percent(STORAGE_PERCENT),
+        "Реклама": format_percent(ADVERTISING_PERCENT),
+        "Маржа": format_percent(TARGET_MARGIN_PERCENT),
         "Цена ФБО": price_fbo,
         "Цена ФБС": price_fbs,
         "Выгружаем": round(price_fbo) if price_fbo is not None else None,
         "РРЦ": rrc,
-        "Мин маржа": MIN_MARGIN_PERCENT,
+        "Мин маржа": format_percent(MIN_MARGIN_PERCENT),
         "Мин. цена ФБО": min_price_fbo,
         "Мин. цена ФБС": min_price_fbs,
     })
