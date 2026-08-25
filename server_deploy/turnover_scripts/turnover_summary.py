@@ -199,23 +199,24 @@ if not rows:
     raise SystemExit(1)
 
 # ==========================================
-# 3. РАЗНИЦА НЕДЕЛЯ К НЕДЕЛЕ (ПОСЛЕДНИЕ ДВА СНИМКА)
+# 3. РАЗНИЦА НЕДЕЛЯ К НЕДЕЛЕ (ПОСЛЕДНИЕ ДВЕ ДОСТУПНЫЕ ТОЧКИ ПО КАЖДОЙ КОЛОНКЕ)
 # ==========================================
-print("[3/4] Расчет разницы неделя к неделе (последние два снимка)...")
+# Считаем разницу по каждой колонке НЕЗАВИСИМО, беря последние два снимка, где
+# именно эта колонка не пустая — а не слепо "последние две строки таблицы".
+# Иначе если у одной недели конкретная метрика помечена как недоступная (см.
+# защиту от битых данных платного хранения выше), "н/д" в этой колонке висело
+# бы до следующего запуска — а так сравнение просто пропускает сломанную неделю
+# и берет ближайшую валидную пару.
+print("[3/4] Расчет разницы неделя к неделе (по каждой колонке отдельно)...")
 metric_cols = [c for c in rows[0].keys() if c != "Дата"]
 diff_row = {"Дата": "Разница в % неделя к неделе"}
-if len(rows) >= 2:
-    prev_row, curr_row = rows[-2], rows[-1]
-    for col in metric_cols:
-        prev_val = prev_row[col]
-        curr_val = curr_row[col]
-        if prev_val is None or curr_val is None:
-            diff_row[col] = "н/д"
-        else:
-            diff_row[col] = f"{((curr_val - prev_val) / prev_val * 100):+.1f}%" if prev_val else "0.0%"
-else:
-    for col in metric_cols:
-        diff_row[col] = "0.0%"
+for col in metric_cols:
+    available = [r[col] for r in rows if r[col] is not None]
+    if len(available) >= 2:
+        prev_val, curr_val = available[-2], available[-1]
+        diff_row[col] = f"{((curr_val - prev_val) / prev_val * 100):+.1f}%" if prev_val else "0.0%"
+    else:
+        diff_row[col] = "н/д"
 
 # ==========================================
 # 4. ГЕНЕРАЦИЯ EXCEL-ФАЙЛА
