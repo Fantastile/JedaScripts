@@ -260,7 +260,14 @@ print(f"[5/10] Заказы за последние 28 дней (FBO) посчи
 # такого поля не содержат/не существуют). Поэтому отчет "Стоимость размещения по
 # товарам на складе Ozon" скачивается вручную из личного кабинета Ozon и кладется
 # в reports_turnover_input/ перед запуском скрипта. Берем из него колонки
-# D (Артикул, ключ сопоставления), H, P и R.
+# D (Артикул, ключ сопоставления), H, R и T.
+#
+# ВНИМАНИЕ: 25.08.2026 Ozon поменял структуру этого отчета — раньше "штуки"/"дни"
+# были в колонках P/R с заголовками "Платно, шт"/"Дней до первой платности", теперь
+# это колонки R/T с заголовками "Вынужденное размещение, шт"/"Дней до начала
+# вынужденного размещения" (наши собственные названия колонок в итоговом отчете не
+# меняем — "Платное хранение"/"Дней до платного хранения" остаются как были).
+# Если Ozon снова поменяет раскладку — искать по этому же принципу заново.
 print("[6/10] Поиск отчета о стоимости размещения (ручная выгрузка из Ozon)...")
 manual_reports_dir = os.path.join(REPO_ROOT, "reports_turnover_input")
 os.makedirs(manual_reports_dir, exist_ok=True)
@@ -283,17 +290,18 @@ else:
 
     storage_df = read_manual_report_columns(
         storage_report_path,
-        usecols="D,H,P,R",
-        header_markers=["Артикул", "Прогноз стоимости размещения", "Платно, шт", "Дней до первой платности"],
-        column_names=["Артикул", "Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"],
+        usecols="D,H,R,T",
+        header_markers=["Артикул", "Прогноз стоимости размещения", "Вынужденное размещение, шт",
+                         "Дней до начала вынужденного размещения"],
+        column_names=["Артикул", "Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"],
     )
-    storage_df[["Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"]] = (
-        storage_df[["Прогноз размещения до конца месяца", "Платное хранение, шт", "Дней до платного хранения"]].fillna(0)
+    storage_df[["Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"]] = (
+        storage_df[["Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"]].fillna(0)
     )
     for _, storage_row in storage_df.iterrows():
         storage_map[str(storage_row["Артикул"])] = {
             "Прогноз размещения до конца месяца": storage_row["Прогноз размещения до конца месяца"],
-            "Платное хранение, шт": storage_row["Платное хранение, шт"],
+            "Платное хранение": storage_row["Платное хранение"],
             "Дней до платного хранения": storage_row["Дней до платного хранения"],
         }
     print(f"[6/10] Загружено {len(storage_map)} позиций из отчета о размещении.")
@@ -444,7 +452,7 @@ for offer_id in offer_ids:
         "name": ozon_names_map.get(offer_id, ''),
         "fbo_stock": fbo_stock,
         "fbo_orders": fbo_orders,
-        "paid_storage_qty": storage_info.get("Платное хранение, шт", 0),
+        "paid_storage_qty": storage_info.get("Платное хранение", 0),
         "days_to_paid_storage": storage_info.get("Дней до платного хранения", 0),
         "placement_forecast": storage_info.get("Прогноз размещения до конца месяца", 0),
         "new_price": new_price,
@@ -494,7 +502,7 @@ for category in sorted(categories_tree.keys()):
         "Категория": category,
         "Остаток FBO": cat_fbo_stock,
         "Количество заказов FBO за 28 дней": cat_fbo_orders,
-        "Платное хранение, шт": sum(it["paid_storage_qty"] for it in category_items),
+        "Платное хранение": sum(it["paid_storage_qty"] for it in category_items),
         "Дней до платного хранения": min_days_to_paid_storage(category_items),
         "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in category_items),
         price_start_col: 0,
@@ -544,7 +552,7 @@ for category in sorted(categories_tree.keys()):
             "Категория": None,
             "Остаток FBO": base_fbo_stock,
             "Количество заказов FBO за 28 дней": base_fbo_orders,
-            "Платное хранение, шт": sum(it["paid_storage_qty"] for it in base_items),
+            "Платное хранение": sum(it["paid_storage_qty"] for it in base_items),
             "Дней до платного хранения": min_days_to_paid_storage(base_items),
             "Прогноз размещения до конца месяца": sum(it["placement_forecast"] for it in base_items),
             price_start_col: base_old_price,
@@ -568,7 +576,7 @@ for category in sorted(categories_tree.keys()):
                 "Категория": None,
                 "Остаток FBO": it["fbo_stock"],
                 "Количество заказов FBO за 28 дней": it["fbo_orders"],
-                "Платное хранение, шт": it["paid_storage_qty"],
+                "Платное хранение": it["paid_storage_qty"],
                 "Дней до платного хранения": it["days_to_paid_storage"],
                 "Прогноз размещения до конца месяца": it["placement_forecast"],
                 price_start_col: 0,
@@ -595,12 +603,30 @@ print(f"[9/10] Иерархия построена: {len(categories_tree)} ка�
 print("[10/10] Формирование Excel-отчета...")
 df = pd.DataFrame(columns_data, columns=[
     "Категория", "Артикул", "Название", "Остаток FBO", "Количество заказов FBO за 28 дней",
-    "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
+    "Платное хранение", "Дней до платного хранения", "Прогноз размещения до конца месяца",
     price_start_col, price_end_col, "Изменение цены", "Изменение цены в %",
     days_left_start_col, days_left_end_col,
     "Себестоимость", "Себестоимость проданных", "Остаток по себестоимости", "РРЦ",
 ])
 print(f"[10/10] DataFrame собран: {len(df)} строк, {len(df.columns)} колонок.")
+
+# Округление перед записью в Excel — исходные значения приходят с длинными хвостами
+# после запятой (деление/умножение float'ов из API и 1С). Строковые "сентинелы"
+# ("нулевой остаток FBO", "нет продаж" в колонках "На какое кол-во дней хватит
+# товара") трогать нельзя — round() на них упадет, поэтому применяется только
+# к числовым значениям, строки остаются как есть.
+MONEY_COLUMNS = ["Себестоимость", "Себестоимость проданных", "Остаток по себестоимости", "РРЦ",
+                 price_start_col, price_end_col, "Изменение цены", "Прогноз размещения до конца месяца"]
+PERCENT_COLUMNS = ["Изменение цены в %"]
+WHOLE_NUMBER_COLUMNS = ["Остаток FBO", "Количество заказов FBO за 28 дней", "Платное хранение",
+                        "Дней до платного хранения", days_left_start_col, days_left_end_col]
+
+for col in MONEY_COLUMNS:
+    df[col] = df[col].apply(lambda v: round(v, 2) if isinstance(v, (int, float)) else v)
+for col in PERCENT_COLUMNS:
+    df[col] = df[col].apply(lambda v: round(v, 1) if isinstance(v, (int, float)) else v)
+for col in WHOLE_NUMBER_COLUMNS:
+    df[col] = df[col].apply(lambda v: round(v) if isinstance(v, (int, float)) else v)
 
 reports_dir = os.path.join(REPO_ROOT, "reports_turnover")
 os.makedirs(reports_dir, exist_ok=True)
@@ -630,7 +656,7 @@ try:
 
     numeric_columns = {
         "Остаток FBO", "Количество заказов FBO за 28 дней",
-        "Платное хранение, шт", "Дней до платного хранения", "Прогноз размещения до конца месяца",
+        "Платное хранение", "Дней до платного хранения", "Прогноз размещения до конца месяца",
         price_start_col, price_end_col, "Изменение цены", "Изменение цены в %",
         days_left_start_col, days_left_end_col,
         "Себестоимость", "Себестоимость проданных", "Остаток по себестоимости", "РРЦ",

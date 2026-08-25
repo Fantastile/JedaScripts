@@ -41,9 +41,10 @@ SELECTION_FILE = os.path.join(ARCHIVE_DIR, ".summary_selection.json")
 MIN_GAP_DAYS = 5
 
 ORDERS_COL = "Количество заказов FBO за 28 дней"
+PAID_STORAGE_COL = "Платное хранение"
 REQUIRED_COLUMNS = ["Название", "Остаток FBO", ORDERS_COL, "Остаток по себестоимости",
                     "Себестоимость проданных", "Прогноз размещения до конца месяца",
-                    "Платное хранение, шт"]
+                    PAID_STORAGE_COL]
 
 # ==========================================
 # 1. СПИСОК АРХИВНЫХ СНИМКОВ (АВТОВЫБОР + РУЧНЫЕ ПЕРЕОПРЕДЕЛЕНИЯ)
@@ -117,6 +118,13 @@ for snapshot_date, name in selected:
         print(f"  [!] Не удалось прочитать {name}, пропускаю: {exc}")
         continue
 
+    # Обратная совместимость со старыми архивными файлами (до 25.08.2026), где
+    # эта колонка называлась "Платное хранение, шт" — переименовываем на лету,
+    # чтобы старые недели не выпадали из сводки после переименования колонки
+    # в turnover_report.py.
+    if "Платное хранение, шт" in df.columns and PAID_STORAGE_COL not in df.columns:
+        df = df.rename(columns={"Платное хранение, шт": PAID_STORAGE_COL})
+
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         print(f"  [!] В {name} нет колонок {missing} (старый формат отчета?) — пропускаю")
@@ -134,8 +142,30 @@ for snapshot_date, name in selected:
     stock_cost_value = leaf["Остаток по себестоимости"].sum()
     sold_cost_value = leaf["Себестоимость проданных"].sum()
     placement_forecast = leaf["Прогноз размещения до конца месяца"].sum()
-    paid_storage_qty = leaf["Платное хранение, шт"].sum()
-    paid_storage_sku = int((leaf["Платное хранение, шт"] > 0).sum())
+
+    # "Платное хранение" должно быть целым количеством штук — если у большинства
+    # ненулевых значений есть дробная часть, это признак того, что ручная выгрузка
+    # Ozon "Стоимость размещения" на момент генерации ЭТОГО конкретного снимка
+    # съехала по колонкам (Ozon периодически меняет раскладку столбцов, см. правку
+    # от 25.08.2026 в turnover_report.py) и в колонку попали деньги, а не штуки.
+    # В этом случае не тащим заведомо мусорные числа в сводку — оставляем эти два
+    # показателя пустыми для недели, остальные метрики недели остаются в силе.
+    paid_storage = leaf[PAID_STORAGE_COL].fillna(0)
+    nonzero_paid_storage = paid_storage[paid_storage > 0]
+    looks_broken = (
+        len(nonzero_paid_storage) > 0
+        and (abs(nonzero_paid_storage - nonzero_paid_storage.round()) > 0.01).mean() > 0.5
+    )
+    if looks_broken:
+        print(f"  [!] В {name} колонка '{PAID_STORAGE_COL}' похожа на суммы в рублях, а не штуки "
+              f"(дробные значения у {len(nonzero_paid_storage)} товаров) — вероятно, при выгрузке "
+              f"этого отчета из Ozon съехали колонки. 'Платно товаров кол-во'/'Платно товаров SKU' "
+              f"для этой недели оставлены пустыми, остальные метрики посчитаны как обычно.")
+        paid_storage_qty = None
+        paid_storage_sku = None
+    else:
+        paid_storage_qty = round(paid_storage.sum())
+        paid_storage_sku = int((paid_storage > 0).sum())
 
     no_movement_sku = len(no_movement)
     no_movement_units = no_movement["Остаток FBO"].sum()
@@ -157,7 +187,7 @@ for snapshot_date, name in selected:
         "Себестоимость проданного товара": round(sold_cost_value, 2),
         "Товары без движения в себестоимости": round(no_movement_cost, 2),
         "Прогноз платности до конца месяца": round(placement_forecast, 2),
-        "Платно товаров кол-во": round(paid_storage_qty),
+        "Платно товаров кол-во": paid_storage_qty,
         "Платно товаров SKU": paid_storage_sku,
     })
     print(f"  [+] {snapshot_date}: остаток {round(fbo_stock)} шт, заказы(28д) {round(orders_28d)} шт")
@@ -179,7 +209,10 @@ if len(rows) >= 2:
     for col in metric_cols:
         prev_val = prev_row[col]
         curr_val = curr_row[col]
-        diff_row[col] = f"{((curr_val - prev_val) / prev_val * 100):+.1f}%" if prev_val else "0.0%"
+        if prev_val is None or curr_val is None:
+            diff_row[col] = "н/д"
+        else:
+            diff_row[col] = f"{((curr_val - prev_val) / prev_val * 100):+.1f}%" if prev_val else "0.0%"
 else:
     for col in metric_cols:
         diff_row[col] = "0.0%"
