@@ -260,7 +260,7 @@ print(f"[5/10] Заказы за последние 28 дней (FBO) посчи
 # такого поля не содержат/не существуют). Поэтому отчет "Стоимость размещения по
 # товарам на складе Ozon" скачивается вручную из личного кабинета Ozon и кладется
 # в reports_turnover_input/ перед запуском скрипта. Берем из него колонки
-# D (Артикул, ключ сопоставления), H, R и T.
+# D (Артикул, ключ сопоставления), H, R, T и U.
 #
 # ВНИМАНИЕ: 25.08.2026 Ozon поменял структуру этого отчета — раньше "штуки"/"дни"
 # были в колонках P/R с заголовками "Платно, шт"/"Дней до первой платности", теперь
@@ -268,6 +268,9 @@ print(f"[5/10] Заказы за последние 28 дней (FBO) посчи
 # вынужденного размещения" (наши собственные названия колонок в итоговом отчете не
 # меняем — "Платное хранение"/"Дней до платного хранения" остаются как были).
 # Если Ozon снова поменяет раскладку — искать по этому же принципу заново.
+# Колонка U ("Дата начала вынужденного размещения") используется только для
+# помесячного прогноза платности на втором листе отчета (см. раздел 9.5) — точная
+# календарная дата удобнее для распределения по месяцам, чем "Дней до...".
 print("[6/10] Поиск отчета о стоимости размещения (ручная выгрузка из Ozon)...")
 manual_reports_dir = os.path.join(REPO_ROOT, "reports_turnover_input")
 os.makedirs(manual_reports_dir, exist_ok=True)
@@ -290,10 +293,11 @@ else:
 
     storage_df = read_manual_report_columns(
         storage_report_path,
-        usecols="D,H,R,T",
+        usecols="D,H,R,T,U",
         header_markers=["Артикул", "Прогноз стоимости размещения", "Вынужденное размещение, шт",
-                         "Дней до начала вынужденного размещения"],
-        column_names=["Артикул", "Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"],
+                         "Дней до начала вынужденного размещения", "Дата начала вынужденного размещения"],
+        column_names=["Артикул", "Прогноз размещения до конца месяца", "Платное хранение",
+                      "Дней до платного хранения", "Дата начала платного хранения"],
     )
     storage_df[["Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"]] = (
         storage_df[["Прогноз размещения до конца месяца", "Платное хранение", "Дней до платного хранения"]].fillna(0)
@@ -303,6 +307,7 @@ else:
             "Прогноз размещения до конца месяца": storage_row["Прогноз размещения до конца месяца"],
             "Платное хранение": storage_row["Платное хранение"],
             "Дней до платного хранения": storage_row["Дней до платного хранения"],
+            "Дата начала платного хранения": storage_row["Дата начала платного хранения"],
         }
     print(f"[6/10] Загружено {len(storage_map)} позиций из отчета о размещении.")
 
@@ -455,6 +460,7 @@ for offer_id in offer_ids:
         "paid_storage_qty": storage_info.get("Платное хранение", 0),
         "days_to_paid_storage": storage_info.get("Дней до платного хранения", 0),
         "placement_forecast": storage_info.get("Прогноз размещения до конца месяца", 0),
+        "forced_placement_date": storage_info.get("Дата начала платного хранения", None),
         "new_price": new_price,
         "days_left_end": days_left_end,
         "cost_price": cost_price,
@@ -598,6 +604,53 @@ print(f"[9/10] Иерархия построена: {len(categories_tree)} ка�
       f"{len(leaf_items)} артикулов с размером.")
 
 # ==========================================
+# 9.5 ПРОГНОЗ ПЛАТНОГО ХРАНЕНИЯ ПО МЕСЯЦАМ (2-Й ЛИСТ ОТЧЕТА)
+# ==========================================
+# Для каждого артикула — сколько товара станет платным в ближайшие 6 месяцев
+# (текущий + 5 следующих). Ozon не дает готовой помесячной раскладки, поэтому
+# строится приближение по договоренности с пользователем (27.08.2026):
+#   - Текущий месяц = то, что уже платно сейчас ("Платное хранение", колонка R).
+#   - Месяц, на который приходится "Дата начала платного хранения" (колонка U,
+#     если она есть и попадает в ближайшие 6 месяцев) — туда добавляется ВЕСЬ
+#     текущий остаток FBO этого артикула целиком (Ozon не дает более точной
+#     разбивки на партии/даты поставки внутри одного SKU).
+# На практике эти два случая не пересекаются — если у артикула уже что-то
+# платно сейчас (R > 0), дата начала (U) у него, как правило, пустая (и
+# наоборот) — таково поведение самого отчета Ozon.
+print("[9.5/10] Расчет прогноза платного хранения по месяцам...")
+
+MONTH_NAMES_RU = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                   "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+
+months_window = []
+for m in range(6):
+    total_month_idx = (period_end_msk.month - 1) + m
+    year = period_end_msk.year + total_month_idx // 12
+    month = total_month_idx % 12 + 1
+    months_window.append((year, month))
+
+monthly_forecast_rows = []
+for item in leaf_items:
+    buckets = [0] * 6
+    buckets[0] = item["paid_storage_qty"]
+
+    forced_date = item.get("forced_placement_date")
+    if forced_date is not None and not pd.isna(forced_date):
+        forced_date = pd.Timestamp(forced_date)
+        month_idx = (forced_date.year - period_end_msk.year) * 12 + (forced_date.month - period_end_msk.month)
+        if 0 <= month_idx <= 5:
+            buckets[month_idx] += item["fbo_stock"]
+
+    if sum(buckets) > 0:
+        monthly_forecast_rows.append({
+            "Артикул": item["offer_id"],
+            "Название": item["name"],
+            **{f"{MONTH_NAMES_RU[month]} {year}": qty for (year, month), qty in zip(months_window, buckets)},
+        })
+
+print(f"[9.5/10] Артикулов с прогнозом платности в ближайшие 6 месяцев: {len(monthly_forecast_rows)}.")
+
+# ==========================================
 # 10. ГЕНЕРАЦИЯ EXCEL-ОТЧЕТА
 # ==========================================
 print("[10/10] Формирование Excel-отчета...")
@@ -700,6 +753,33 @@ try:
             if cell.value:
                 max_len = max(max_len, len(str(cell.value)))
         ws.column_dimensions[col_letter].width = max(max_len + 3, 13)
+
+    print("[10/10] Формирование 2-го листа (прогноз платности по месяцам)...")
+    month_cols = [f"{MONTH_NAMES_RU[month]} {year}" for (year, month) in months_window]
+    forecast_df = pd.DataFrame(monthly_forecast_rows, columns=["Артикул", "Название"] + month_cols)
+
+    ws2 = wb.create_sheet("Прогноз платности по месяцам")
+    ws2.append(["Артикул", "Название"] + month_cols)
+    for row in forecast_df.itertuples(index=False):
+        ws2.append(list(row))
+
+    forecast_numeric_col_idxs = set(range(3, 3 + len(month_cols)))
+    for cell in ws2[1]:
+        cell.font = font_bold
+        cell.alignment = align_left
+        cell.border = grid_border
+    for row_idx in range(2, ws2.max_row + 1):
+        for cell in ws2[row_idx]:
+            cell.font = font_regular
+            cell.alignment = align_right if cell.column in forecast_numeric_col_idxs else align_left
+            cell.border = grid_border
+    for col in ws2.columns:
+        max_len = 0
+        col_letter = openpyxl.utils.get_column_letter(col[0].column)
+        for cell in col:
+            if cell.value:
+                max_len = max(max_len, len(str(cell.value)))
+        ws2.column_dimensions[col_letter].width = max(max_len + 3, 13)
 
     wb.save(output_filename)
     print(f"\n[ОК] Отчет успешно сгенерирован и оформлен: {output_filename}")
