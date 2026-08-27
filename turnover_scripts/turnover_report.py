@@ -760,6 +760,9 @@ try:
 
     ws2 = wb.create_sheet("Прогноз платности по месяцам")
     ws2.append(["Артикул", "Название"] + month_cols)
+    # Строка 2 — сумма по каждому месяцу по всем артикулам ниже.
+    totals_row = ["", "Итого"] + [forecast_df[col].sum() for col in month_cols]
+    ws2.append(totals_row)
     for row in forecast_df.itertuples(index=False):
         ws2.append(list(row))
 
@@ -768,7 +771,11 @@ try:
         cell.font = font_bold
         cell.alignment = align_left
         cell.border = grid_border
-    for row_idx in range(2, ws2.max_row + 1):
+    for cell in ws2[2]:
+        cell.font = font_bold
+        cell.alignment = align_right if cell.column in forecast_numeric_col_idxs else align_left
+        cell.border = grid_border
+    for row_idx in range(3, ws2.max_row + 1):
         for cell in ws2[row_idx]:
             cell.font = font_regular
             cell.alignment = align_right if cell.column in forecast_numeric_col_idxs else align_left
