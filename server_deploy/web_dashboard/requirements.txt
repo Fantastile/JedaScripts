@@ -4,3 +4,4 @@ gunicorn
 requests
 pandas
 openpyxl
+python-calamine
