@@ -1,6 +1,7 @@
 import requests
 import pandas as pd
 import os
+import sys
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 import re
@@ -34,7 +35,7 @@ URL_INFO_FBS = '/v4/posting/fbs/list'
 URL_INFO_FBO = '/v3/posting/fbo/list'
 
 
-WEEKS_COUNT = 3
+WEEKS_COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 # ==========================================
 # 2. ОПРЕДЕЛЕНИЕ ФУНКЦИЙ РАБОТЫ С API
 # ==========================================
