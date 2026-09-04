@@ -1,7 +1,6 @@
 import requests
 import pandas as pd
 import os
-import sys
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 import re
@@ -31,23 +30,11 @@ print(f"[1/7] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID
       f"LOGIN: {'есть' if LOGIN else 'ОТСУТСТВУЕТ'})")
 
 OZON_BASE_URL = "https://api-seller.ozon.ru"
-URL_PRODUCT_LIST = '/v3/product/list'
-URL_INFO_ATTRIBUTES = '/v4/product/info/attributes'
 URL_INFO_FBS = '/v4/posting/fbs/list'
 URL_INFO_FBO = '/v3/posting/fbo/list'
-URL_DESCRIPTION_CATEGORY_TREE = '/v1/description-category/tree'
-URL_ANALYTICS_STOCKS = '/v1/analytics/stocks'
-URL_ANALYTICS_MANAGE_STOCKS = '/v1/analytics/manage/stocks'
 
 
 WEEKS_COUNT = 3
-try:
-    if len(sys.argv) > 1:
-        WEEKS_COUNT = int(sys.argv[1])
-except ValueError:
-    print(f"[ОШИБКА] Некорректное количество периодов: '{sys.argv[1]}' — используется значение по умолчанию (3)")
-    WEEKS_COUNT = 3
-print(f"[НАСТРОЙКА] Количество периодов для отчета: {WEEKS_COUNT}")
 # ==========================================
 # 2. ОПРЕДЕЛЕНИЕ ФУНКЦИЙ РАБОТЫ С API
 # ==========================================

@@ -201,19 +201,11 @@ print(f"[4/10] Текущий остаток FBO получен для {len(stoc
 print("[5/10] Расчет границ последней недели и последних 28 дней (МСК)...")
 tz_moscow = timezone(timedelta(hours=3))
 
-# ВРЕМЕННО НА ПЕРИОД РАЗРАБОТКИ: фиксированный период 22.07-30.07, чтобы совпадать
-# с датой примера отчета о платном хранении (см. раздел 6). Убрать после отладки
-# и вернуть расчет недели, заканчивающейся сегодняшним днем (днем запуска скрипта).
-DEV_FIXED_PERIOD = False
-if DEV_FIXED_PERIOD:
-    period_start_msk = datetime(2026, 7, 22, tzinfo=tz_moscow)
-    period_end_msk = datetime(2026, 7, 30, tzinfo=tz_moscow)
-else:
-    now_msk = datetime.now(tz_moscow)
-    # Неделя заканчивается сегодняшним днем (когда запущен скрипт), а не вчерашним —
-    # т.е. включает сегодня как последний, пусть и еще не полностью прошедший, день.
-    period_end_msk = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
-    period_start_msk = period_end_msk - timedelta(days=6)
+now_msk = datetime.now(tz_moscow)
+# Неделя заканчивается сегодняшним днем (когда запущен скрипт), а не вчерашним —
+# т.е. включает сегодня как последний, пусть и еще не полностью прошедший, день.
+period_end_msk = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
+period_start_msk = period_end_msk - timedelta(days=6)
 
 orders_period_start_msk = period_end_msk - timedelta(days=27)
 orders_since = orders_period_start_msk.strftime('%Y-%m-%dT00:00:00+03:00')

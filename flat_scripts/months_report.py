@@ -26,13 +26,8 @@ print(f"[1/7] Ключи загружены (CLIENT_ID: {'есть' if CLIENT_ID
       f"LOGIN: {'есть' if LOGIN else 'ОТСУТСТВУЕТ'})")
 
 OZON_BASE_URL = "https://api-seller.ozon.ru"
-URL_PRODUCT_LIST = '/v3/product/list'
-URL_INFO_ATTRIBUTES = '/v4/product/info/attributes'
 URL_INFO_FBS = '/v4/posting/fbs/list'
 URL_INFO_FBO = '/v3/posting/fbo/list'
-URL_DESCRIPTION_CATEGORY_TREE = '/v1/description-category/tree'
-URL_ANALYTICS_STOCKS = '/v1/analytics/stocks'
-URL_ANALYTICS_MANAGE_STOCKS = '/v1/analytics/manage/stocks'
 
 
 WEEKS_COUNT = 3
